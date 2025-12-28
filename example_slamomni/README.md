@@ -360,3 +360,29 @@ singularity exec --nv \
       --output_path ./results/ \
       --log_samples"
 ```
+
+## Full training: speech input
+
+This is a speech-input, text-output model.
+
+### 1. Preprocessing
+
+#### Extract whisper embedding
+
+```bash
+singularity exec --nv \
+  -B /work/u3937558/slamkit:/workspace \
+  -B /work/u3937558/data:/data \
+  -B /work/u3937558/.cache:/tmp/cache \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    export HF_DATASETS_CACHE=/tmp/cache/huggingface/datasets && \
+    export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
+    cd /workspace/example_slamomni && python extract_whisper_embeddings.py \
+      --input_path '/data/*.parquet' \
+      --output_file audio_repr/whisper_embeddings.jsonl \
+      --model_name openai/whisper-tiny \
+      --audio_column question_audio \
+      --downsample_k 5 \
+      --num_samples 100"
+```
