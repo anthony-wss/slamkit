@@ -7,8 +7,10 @@ Audio is processed on-the-fly using a frozen Whisper encoder with a trainable pr
 """
 
 import logging
+import math
 import os
 from pathlib import Path
+from glob import glob
 
 import hydra
 import torch
@@ -22,6 +24,39 @@ from slamkit.trainer import RunTimeStopperCallback, MaxTokensStopperCallback
 from slamkit.utils.init_utils import init_wandb, init_compile
 
 logger = logging.getLogger(__name__)
+
+
+def count_parquet_rows(file_pattern: str) -> int:
+    """
+    Quickly count total rows in parquet file(s) using metadata.
+
+    Args:
+        file_pattern: Path to parquet file or glob pattern (e.g., "data/*.parquet")
+
+    Returns:
+        Total number of rows across all matching files
+    """
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise ImportError("pyarrow is required for parquet datasets. Install with: pip install pyarrow")
+
+    # Expand glob pattern
+    if "*" in file_pattern:
+        files = sorted(glob(file_pattern))
+    else:
+        files = [file_pattern]
+
+    if not files:
+        raise ValueError(f"No files found matching pattern: {file_pattern}")
+
+    total_rows = 0
+    for file_path in files:
+        parquet_file = pq.ParquetFile(file_path)
+        total_rows += parquet_file.metadata.num_rows
+
+    logger.info(f"Counted {total_rows:,} rows across {len(files)} parquet file(s)")
+    return total_rows
 
 
 class WhisperInputTrainer(Trainer):
@@ -80,7 +115,7 @@ class WhisperInputTrainer(Trainer):
             # Update the final output with all collected metrics
             # This way the Trainer logs all metrics once
             if final_output is not None:
-                final_output.metrics = all_metrics
+                final_output = final_output._replace(metrics=all_metrics)
 
             return final_output
 
@@ -221,6 +256,36 @@ def main(cfg: DictConfig):
 
     logger.info("Model initialized")
 
+    # Freeze text embeddings and lm_head if requested
+    if cfg.get('freeze_text_embeddings', False):
+        logger.info('Freezing text embeddings and lm_head...')
+
+        # Freeze input embeddings
+        input_embeddings = model.language_model.get_input_embeddings()
+        input_embeddings.weight.requires_grad = False
+        num_input_params = input_embeddings.weight.numel()
+        logger.info(f'Frozen input embeddings: {input_embeddings.weight.shape} ({num_input_params:,} parameters)')
+
+        # Freeze output embeddings (lm_head)
+        output_embeddings = model.language_model.get_output_embeddings()
+        if output_embeddings is not None:
+            output_embeddings.weight.requires_grad = False
+            num_output_params = output_embeddings.weight.numel()
+            logger.info(f'Frozen lm_head: {output_embeddings.weight.shape} ({num_output_params:,} parameters)')
+
+        # Verify audio projector is still trainable
+        projector_trainable = any(p.requires_grad for p in model.audio_projector.parameters())
+        logger.info(f'Audio projector trainable: {projector_trainable}')
+
+        # Count trainable parameters
+        total_params = sum(p.numel() for p in model.parameters())
+        trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        frozen_params = total_params - trainable_params
+        logger.info(f'Total parameters: {total_params:,}')
+        logger.info(f'Trainable parameters: {trainable_params:,} ({100 * trainable_params / total_params:.2f}%)')
+        logger.info(f'Frozen parameters: {frozen_params:,} ({100 * frozen_params / total_params:.2f}%)')
+        logger.info('Text embeddings and lm_head frozen successfully')
+
     # Load tokenizer (for the data collator to tokenize text)
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.model.get("language_model_name", "Qwen/Qwen3-0.6B"),
@@ -263,13 +328,54 @@ def main(cfg: DictConfig):
         )
         logger.info("Created evaluation collators for: with_both, audio_only, text_only")
 
-    # Initialize W&B if requested
-    if cfg.get('logger') and cfg.logger.get('use_wandb', False):
-        init_wandb(cfg)
-        logger.info("Weights & Biases initialized")
-
     # Setup training arguments
     training_args = TrainingArguments(**OmegaConf.to_container(cfg.training_args, resolve=True))
+
+    # Initialize W&B if requested
+    if cfg.get('logger') and cfg.logger.get('report_to') == 'wandb':
+        name = os.path.basename(os.path.normpath(cfg.training_args.output_dir))
+
+        if int(os.environ.get('RANK', 0)) == 0:
+            init_wandb(cfg, name)
+
+        training_args.run_name = name
+        training_args.report_to = ['wandb']
+        logger.info("Weights & Biases initialized")
+    else:
+        training_args.report_to = []
+
+    # Handle streaming datasets: auto-calculate max_steps if not specified
+    if cfg.data.get("streaming", False) and training_args.max_steps <= 0:
+        logger.info("Streaming mode enabled and max_steps not set. Calculating from dataset size...")
+
+        # Count rows in training dataset
+        num_train_samples = count_parquet_rows(cfg.data.train_path)
+
+        # Calculate max_steps
+        # max_steps = (num_samples / effective_batch_size) * num_epochs
+        world_size = int(os.environ.get("WORLD_SIZE", 1))
+        effective_batch_size = (
+            training_args.per_device_train_batch_size
+            * training_args.gradient_accumulation_steps
+            * world_size
+        )
+
+        steps_per_epoch = math.ceil(num_train_samples / effective_batch_size)
+        max_steps = steps_per_epoch * training_args.num_train_epochs
+
+        logger.info(f"Dataset size: {num_train_samples:,} samples")
+        logger.info(f"Effective batch size: {effective_batch_size} (per_device={training_args.per_device_train_batch_size}, "
+                   f"grad_accum={training_args.gradient_accumulation_steps}, world_size={world_size})")
+        logger.info(f"Steps per epoch: {steps_per_epoch:,}")
+        logger.info(f"Total epochs: {training_args.num_train_epochs}")
+        logger.info(f"Calculated max_steps: {max_steps:,}")
+
+        # Update training args
+        training_args.max_steps = max_steps
+
+        # Important: Set num_train_epochs to a large value to avoid early stopping
+        # The Trainer will stop at max_steps
+        training_args.num_train_epochs = 999999
 
     # Initialize callbacks
     callbacks = []

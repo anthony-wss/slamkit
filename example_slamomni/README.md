@@ -409,16 +409,22 @@ singularity exec --nv \
     export HF_DATASETS_CACHE=/tmp/cache/huggingface/datasets && \
     export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
     cd /workspace && python cli/train_whisper_input.py \
-      data.train_path='/data/*.parquet' \
-      data.val_path='/data/train-00852-of-00853.parquet' \
+      data.train_path='/data/train/*.parquet' \
+      data.val_path='/data/eval/*.parquet' \
       data.transcription_rate=0.5 \
       model.whisper_model_name='openai/whisper-tiny' \
       model.downsample_k=5 \
       training_args.output_dir='example_slamomni/output/whisper_input' \
-      training_args.per_device_train_batch_size=2 \
+      training_args.num_train_epochs=1 \
+      training_args.learning_rate=1e-4 \
+      training_args.logging_steps=10 \
+      training_args.per_device_train_batch_size=16 \
       training_args.eval_strategy=steps \
-      training_args.eval_steps=10 \
-      +training_args.max_steps=100"
+      logger.report_to=wandb \
+      +logger.project=text_then_speech \
+      training_args.save_steps=1000 \
+      training_args.eval_steps=1000 \
+      +freeze_text_embeddings=true"
 ```
 
 #### 2. Inference
