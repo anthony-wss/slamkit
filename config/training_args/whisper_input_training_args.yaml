@@ -1,0 +1,49 @@
+# Training arguments for Whisper input model
+
+# Output
+output_dir: "./whisper_input_output"
+overwrite_output_dir: false
+
+# Training
+num_train_epochs: 3
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 4  # Effective batch size = 4 * 4 = 16
+
+# Optimization
+learning_rate: 2.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.1
+lr_scheduler_type: "cosine"
+optim: "adamw_torch"
+
+# Precision
+bf16: true  # Use bfloat16 mixed precision
+fp16: false
+
+# Logging
+logging_steps: 10
+logging_first_step: true
+logging_strategy: "steps"
+
+# Evaluation
+eval_strategy: "steps"
+eval_steps: 500
+eval_accumulation_steps: 1
+
+# Checkpointing
+save_strategy: "steps"
+save_steps: 500
+save_total_limit: 3  # Keep only last 3 checkpoints
+
+# Hardware
+dataloader_num_workers: 0  # Must be 0 for GPU operations in collator (Whisper extraction)
+dataloader_pin_memory: false  # Must be false since collator returns GPU tensors
+
+# Advanced
+gradient_checkpointing: false
+torch_compile: false
+remove_unused_columns: false  # Important: keep all columns for audio processing
+
+# Reproducibility
+seed: 42

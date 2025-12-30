@@ -1,0 +1,30 @@
+# Configuration for training Whisper input language model
+
+defaults:
+  - training_args: whisper_input_training_args
+  - logger: print
+  - _self_
+
+# Model configuration
+model:
+  pretrained_model: null  # Set to checkpoint path to continue training
+  language_model_name: "Qwen/Qwen3-0.6B"
+  whisper_model_name: "openai/whisper-tiny"  # or "openai/whisper-large-v3-turbo"
+  downsample_k: 5  # Downsample Whisper output from 50Hz to 10Hz
+  projector_hidden_dim: 2048  # Hidden dimension for projector MLP
+  freeze_language_model: false  # Whether to freeze the language model
+
+# Data configuration
+data:
+  train_path: ???  # Path to training parquet file(s), e.g., "/data/train/*.parquet"
+  val_path: null  # Path to validation parquet file(s)
+  streaming: true  # Use streaming mode for large datasets
+  max_length: 2048  # Maximum sequence length
+
+  # Column names in parquet
+  user_text_column: "question"
+  user_audio_column: "question_audio"
+  assistant_text_column: "answer"
+
+# Continue training from checkpoint
+cont_training: false

@@ -367,7 +367,7 @@ This is a speech-input, text-output model.
 
 ### 1. Preprocessing
 
-#### Extract whisper embedding
+#### [deprecated] Extract whisper embedding
 
 The main bottleneck is IO, so the suggested worker number is 4.
 
@@ -392,4 +392,28 @@ singularity exec --nv \
       --batch_size 256 \
       --num_workers 4 \
       --num_samples 10000"
+```
+
+#### 1. Training
+
+This is an integrated training script that directly take *.parquet file as input and produce model training checkpoints.
+
+```bash
+singularity exec --nv \
+  --env SSL_CERT_FILE=/workspace/cacert.pem \
+  -B /work/u3937558/slamkit:/workspace \
+  -B /work/u3937558/data:/data \
+  -B /work/u3937558/.cache:/tmp/cache \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    export HF_DATASETS_CACHE=/tmp/cache/huggingface/datasets && \
+    export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
+    cd /workspace && python cli/train_whisper_input.py \
+      data.train_path='/data/*.parquet' \
+      data.val_path='/data/*.parquet' \
+      model.whisper_model_name='openai/whisper-tiny' \
+      model.downsample_k=5 \
+      training_args.output_dir='example_slamomni/output/whisper_input' \
+      training_args.per_device_train_batch_size=2 \
+      +training_args.max_steps=10"
 ```
