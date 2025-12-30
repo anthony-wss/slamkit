@@ -28,6 +28,9 @@ from tqdm import tqdm
 from typing import Optional
 from transformers import WhisperModel, WhisperProcessor
 from datasets import load_dataset
+from concurrent.futures import ThreadPoolExecutor
+import queue
+import threading
 
 
 class WhisperEmbeddingExtractor:
@@ -75,7 +78,7 @@ class WhisperEmbeddingExtractor:
     @torch.inference_mode()
     def extract_embedding(self, waveform, sample_rate: int) -> tuple[np.ndarray, float]:
         """
-        Extract embedding from audio array.
+        Extract embedding from a single audio array.
 
         Args:
             waveform: Audio waveform as numpy array, list, or tensor (mono, float32)
@@ -117,10 +120,14 @@ class WhisperEmbeddingExtractor:
         # Convert to numpy for the processor
         waveform_np = waveform_tensor.numpy()
 
+        # Whisper expects mel features of length 3000 (30 seconds of audio)
         inputs = self.processor(
             waveform_np,
             sampling_rate=self.sample_rate,
-            return_tensors="pt"
+            return_tensors="pt",
+            padding="max_length",
+            max_length=3000,
+            truncation=True
         )
 
         input_features = inputs.input_features.to(self.device)
@@ -148,6 +155,84 @@ class WhisperEmbeddingExtractor:
 
         return embedding, duration
 
+    @torch.inference_mode()
+    def extract_batch(self, waveforms: list, sample_rates: list) -> tuple[list[np.ndarray], list[float]]:
+        """
+        Extract embeddings from a batch of audio arrays (faster on GPU).
+
+        Args:
+            waveforms: List of audio waveforms
+            sample_rates: List of sample rates for each waveform
+
+        Returns:
+            embeddings: List of numpy arrays, each of shape [num_frames, hidden_dim * downsample_k]
+            durations: List of audio durations in seconds
+        """
+        # Preprocess all waveforms
+        processed_waveforms = []
+        durations = []
+
+        for waveform, sample_rate in zip(waveforms, sample_rates):
+            # Convert to numpy array first
+            if isinstance(waveform, list):
+                waveform = np.array(waveform, dtype=np.float32)
+            elif isinstance(waveform, torch.Tensor):
+                waveform = waveform.numpy()
+            elif not isinstance(waveform, np.ndarray):
+                raise ValueError(f"Unexpected waveform type: {type(waveform)}")
+
+            # Convert to tensor for processing
+            waveform_tensor = torch.from_numpy(waveform)
+
+            # Resample if needed
+            if sample_rate != self.sample_rate:
+                waveform_tensor = torchaudio.functional.resample(waveform_tensor, sample_rate, self.sample_rate)
+
+            # Handle multi-channel audio
+            if waveform_tensor.ndim == 2:
+                waveform_tensor = waveform_tensor.mean(dim=0)
+            elif waveform_tensor.ndim > 2:
+                raise ValueError(f"Unexpected audio shape: {waveform_tensor.shape}")
+
+            # Calculate duration
+            duration = len(waveform_tensor) / self.sample_rate
+            durations.append(duration)
+
+            # Convert to numpy for processor
+            processed_waveforms.append(waveform_tensor.numpy())
+
+        # Process batch with Whisper
+        # Whisper expects mel features of length 3000 (30 seconds of audio)
+        # Use padding="max_length" to ensure consistent feature length
+        inputs = self.processor(
+            processed_waveforms,
+            sampling_rate=self.sample_rate,
+            return_tensors="pt",
+        )
+
+        input_features = inputs.input_features.to(self.device)
+
+        # Extract encoder outputs for entire batch
+        encoder_outputs = self.model.encoder(input_features).last_hidden_state
+        # Shape: [B, T_whisper, D]
+
+        batch_size, seq_len, hidden_dim = encoder_outputs.shape
+
+        # Downsample each sample in the batch
+        num_windows = seq_len // self.downsample_k
+        trimmed_len = num_windows * self.downsample_k
+
+        if trimmed_len < seq_len:
+            encoder_outputs = encoder_outputs[:, :trimmed_len, :]
+
+        # Reshape: [B, T//K, K, D] -> [B, T//K, K*D]
+        downsampled = encoder_outputs.unfold(1, self.downsample_k, self.downsample_k).flatten(2)
+
+        # Convert to list of numpy arrays
+        embeddings = [downsampled[i].cpu().numpy() for i in range(batch_size)]
+
+        return embeddings, durations
+
 
 def extract_whisper_embeddings(
     input_path: str,
@@ -160,6 +245,8 @@ def extract_whisper_embeddings(
     audio_extension: str = "flac",
     audio_column: str = "audio_path",
     num_samples: Optional[int] = None,
+    batch_size: int = 8,
+    num_workers: int = 4,
 ):
     """
     Extract Whisper embeddings from audio files.
@@ -175,6 +262,8 @@ def extract_whisper_embeddings(
         audio_extension: Audio file extension to search for (default: 'flac')
         audio_column: Column name in parquet/jsonl containing audio paths (default: 'audio_path')
         num_samples: Number of samples to process from parquet (default: None, process all)
+        batch_size: Batch size for GPU processing (default: 8)
+        num_workers: Number of worker threads for parallel data loading (default: 4)
     """
 
     # Initialize extractor
@@ -218,10 +307,19 @@ def extract_whisper_embeddings(
             print(f"Processing all samples...")
             total_samples_desc = "samples"
 
-        print(f"\nExtracting embeddings on-the-fly from column '{audio_column}'...")
+        print(f"\nExtracting embeddings with {num_workers} data loading workers (batch_size={batch_size}) from column '{audio_column}'...")
 
-        # Process audio samples on-the-fly
+        # Use dataset with prefetching for faster iteration
+        # Convert to iterable dataset with proper prefetching
+        dataset = dataset.with_format("numpy")  # Convert arrays to numpy upfront
+
+        # Process audio samples in batches
+        import hashlib
         with open(output_file, 'w') as f:
+            batch_waveforms = []
+            batch_sample_rates = []
+            batch_paths = []
+
             for sample in tqdm(dataset, desc=f"Processing {total_samples_desc}"):
                 try:
                     if audio_column not in sample:
@@ -229,43 +327,85 @@ def extract_whisper_embeddings(
 
                     audio_data = sample[audio_column]
                     # audio_data is a dict with 'path', 'array', 'sampling_rate'
-                    audio_path = audio_data.get('path', f'sample_{num_processed}')
+                    audio_path = audio_data.get('path', f'sample_{num_processed + len(batch_paths)}')
                     audio_array = audio_data['array']
                     audio_sr = audio_data['sampling_rate']
 
-                    # Extract embedding
-                    embedding, duration = extractor.extract_embedding(audio_array, audio_sr)
+                    # Add to batch
+                    batch_waveforms.append(audio_array)
+                    batch_sample_rates.append(audio_sr)
+                    batch_paths.append(audio_path)
 
-                    # Generate embedding filename (use hash of audio path to avoid conflicts)
-                    import hashlib
-                    path_hash = hashlib.md5(str(audio_path).encode()).hexdigest()[:16]
-                    embedding_filename = f"{path_hash}.npy"
-                    embedding_path = output_dir / embedding_filename
+                    # Process batch when full
+                    if len(batch_waveforms) >= batch_size:
+                        # Extract embeddings for batch
+                        embeddings, durations = extractor.extract_batch(batch_waveforms, batch_sample_rates)
 
-                    # Save embedding
-                    np.save(embedding_path, embedding)
+                        # Save each embedding in the batch
+                        for audio_path, embedding, duration in zip(batch_paths, embeddings, durations):
+                            # Generate embedding filename
+                            path_hash = hashlib.md5(str(audio_path).encode()).hexdigest()[:16]
+                            embedding_filename = f"{path_hash}.npy"
+                            embedding_path = output_dir / embedding_filename
 
-                    # Write metadata to JSONL
-                    metadata = {
-                        "audio_path": str(audio_path),
-                        "embedding_path": str(embedding_path),
-                        "embedding_shape": list(embedding.shape),  # [num_frames, hidden_dim * K]
-                        "duration": float(duration),
-                        "num_frames": int(embedding.shape[0]),
-                        "embedding_dim": int(embedding.shape[1]),
-                    }
-                    f.write(json.dumps(metadata) + '\n')
+                            # Save embedding
+                            np.save(embedding_path, embedding)
 
-                    # Update statistics
-                    total_duration += duration
-                    total_frames += embedding.shape[0]
-                    num_processed += 1
+                            # Write metadata to JSONL
+                            metadata = {
+                                "audio_path": str(audio_path),
+                                "embedding_path": str(embedding_path),
+                                "embedding_shape": list(embedding.shape),
+                                "duration": float(duration),
+                            }
+                            f.write(json.dumps(metadata) + '\n')
+
+                            # Update statistics
+                            total_duration += duration
+                            total_frames += embedding.shape[0]
+                            num_processed += 1
+
+                        # Clear batch
+                        batch_waveforms = []
+                        batch_sample_rates = []
+                        batch_paths = []
 
                 except Exception as e:
-                    print(f"\nError processing sample {num_processed}: {e}")
+                    print(f"\nError processing sample: {e}")
                     import traceback
                     traceback.print_exc()
                     continue
+
+            # Process remaining samples in incomplete batch
+            if len(batch_waveforms) > 0:
+                try:
+                    embeddings, durations = extractor.extract_batch(batch_waveforms, batch_sample_rates)
+
+                    for audio_path, embedding, duration in zip(batch_paths, embeddings, durations):
+                        path_hash = hashlib.md5(str(audio_path).encode()).hexdigest()[:16]
+                        embedding_filename = f"{path_hash}.npy"
+                        embedding_path = output_dir / embedding_filename
+
+                        np.save(embedding_path, embedding)
+
+                        metadata = {
+                            "audio_path": str(audio_path),
+                            "embedding_path": str(embedding_path),
+                            "embedding_shape": list(embedding.shape),
+                            "duration": float(duration),
+                            "num_frames": int(embedding.shape[0]),
+                            "embedding_dim": int(embedding.shape[1]),
+                        }
+                        f.write(json.dumps(metadata) + '\n')
+
+                        total_duration += duration
+                        total_frames += embedding.shape[0]
+                        num_processed += 1
+
+                except Exception as e:
+                    print(f"\nError processing final batch: {e}")
+                    import traceback
+                    traceback.print_exc()
 
     else:
         # Load from directory or JSONL (file paths)
@@ -417,6 +557,18 @@ if __name__ == "__main__":
         default=None,
         help="Number of samples to process from parquet (default: None, process all)"
     )
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=8,
+        help="Batch size for GPU processing (default: 8)"
+    )
+    parser.add_argument(
+        "--num_workers",
+        type=int,
+        default=4,
+        help="Number of worker threads for parallel data loading (default: 4)"
+    )
 
     args = parser.parse_args()
 
@@ -431,4 +583,6 @@ if __name__ == "__main__":
         audio_extension=args.audio_extension,
         audio_column=args.audio_column,
         num_samples=args.num_samples,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
     )

@@ -369,7 +369,12 @@ This is a speech-input, text-output model.
 
 #### Extract whisper embedding
 
+The main bottleneck is IO, so the suggested worker number is 4.
+
 ```bash
+export ARROW_IO_THREADS=4
+export PYARROW_PARALLEL_READ_ENABLED=1
+
 singularity exec --nv \
   -B /work/u3937558/slamkit:/workspace \
   -B /work/u3937558/data:/data \
@@ -384,5 +389,7 @@ singularity exec --nv \
       --model_name openai/whisper-tiny \
       --audio_column question_audio \
       --downsample_k 5 \
-      --num_samples 100"
+      --batch_size 256 \
+      --num_workers 4 \
+      --num_samples 10000"
 ```
