@@ -410,13 +410,15 @@ singularity exec --nv \
     export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
     cd /workspace && python cli/train_whisper_input.py \
       data.train_path='/data/*.parquet' \
-      data.val_path='/data/*.parquet' \
+      data.val_path='/data/train-00852-of-00853.parquet' \
       data.transcription_rate=0.5 \
       model.whisper_model_name='openai/whisper-tiny' \
       model.downsample_k=5 \
       training_args.output_dir='example_slamomni/output/whisper_input' \
       training_args.per_device_train_batch_size=2 \
-      +training_args.max_steps=10"
+      training_args.eval_strategy=steps \
+      training_args.eval_steps=10 \
+      +training_args.max_steps=100"
 ```
 
 #### 2. Inference

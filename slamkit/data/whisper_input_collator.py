@@ -16,9 +16,16 @@ class WhisperInputDataCollator:
     """
     Data collator for speech+text input -> text output training.
 
+    Supports three modes:
+        - "random": Randomly include transcription based on transcription_rate
+        - "with_both": Always include audio + transcription
+        - "audio_only": Audio only (no transcription text)
+        - "text_only": Text only (no audio embeddings, no "Audio: " prefix)
+
     Constructs sequences like:
-        With transcription: <|im_start|>user\nAudio: <whisper_embeddings>\nTranscription: {user_text}<|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
-        Without transcription: <|im_start|>user\nAudio: <whisper_embeddings><|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
+        with_both: <|im_start|>user\nAudio: <whisper_embeddings>\nTranscription: {user_text}<|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
+        audio_only: <|im_start|>user\nAudio: <whisper_embeddings><|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
+        text_only: <|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
 
     Only the assistant_text portion has labels (rest is masked with -100).
     """
@@ -27,7 +34,8 @@ class WhisperInputDataCollator:
     model: Any  # WhisperInputLM
     max_length: int = 2048
     padding: str = "longest"
-    transcription_rate: float = 0.5  # Probability of including transcription
+    mode: str = "random"  # Options: "random", "with_both", "audio_only", "text_only"
+    transcription_rate: float = 0.5  # Probability of including transcription (only used when mode="random")
 
     def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
         """
@@ -40,33 +48,35 @@ class WhisperInputDataCollator:
         """
         batch_size = len(features)
 
-        # Extract audio and get Whisper embeddings
-        audio_arrays = []
-        audio_srs = []
+        # Extract audio and get Whisper embeddings (skip for text_only mode)
+        audio_embeddings = None
+        if self.mode != "text_only":
+            audio_arrays = []
+            audio_srs = []
 
-        for feature in features:
-            # Load audio
-            if 'user_audio_array' in feature and 'user_audio_sr' in feature:
-                # Direct array (from parquet)
-                audio_array = feature['user_audio_array']
-                audio_sr = feature['user_audio_sr']
-            elif 'user_audio_path' in feature:
-                # Load from file
-                import torchaudio
-                waveform, sr = torchaudio.load(feature['user_audio_path'])
-                if waveform.shape[0] > 1:
-                    waveform = waveform.mean(dim=0, keepdim=True)
-                audio_array = waveform.squeeze(0).numpy()
-                audio_sr = sr
-            else:
-                raise ValueError("Feature must contain either 'user_audio_path' or 'user_audio_array'+'user_audio_sr'")
+            for feature in features:
+                # Load audio
+                if 'user_audio_array' in feature and 'user_audio_sr' in feature:
+                    # Direct array (from parquet)
+                    audio_array = feature['user_audio_array']
+                    audio_sr = feature['user_audio_sr']
+                elif 'user_audio_path' in feature:
+                    # Load from file
+                    import torchaudio
+                    waveform, sr = torchaudio.load(feature['user_audio_path'])
+                    if waveform.shape[0] > 1:
+                        waveform = waveform.mean(dim=0, keepdim=True)
+                    audio_array = waveform.squeeze(0).numpy()
+                    audio_sr = sr
+                else:
+                    raise ValueError("Feature must contain either 'user_audio_path' or 'user_audio_array'+'user_audio_sr'")
 
-            audio_arrays.append(audio_array)
-            audio_srs.append(audio_sr)
+                audio_arrays.append(audio_array)
+                audio_srs.append(audio_sr)
 
-        # Extract and project Whisper embeddings
-        # Shape: [batch_size, num_frames, lm_hidden_size]
-        audio_embeddings = self.model.extract_whisper_embeddings(audio_arrays, audio_srs)
+            # Extract and project Whisper embeddings
+            # Shape: [batch_size, num_frames, lm_hidden_size]
+            audio_embeddings = self.model.extract_whisper_embeddings(audio_arrays, audio_srs)
 
         # Now construct sequences for each sample
         all_inputs_embeds = []
@@ -77,62 +87,95 @@ class WhisperInputDataCollator:
             user_text = feature['user_text']
             assistant_text = feature['assistant_text']
 
-            # Get audio embedding for this sample
-            audio_emb = audio_embeddings[i]  # [num_frames, lm_hidden_size]
-            num_audio_frames = audio_emb.shape[0]
-
-            # Randomly decide whether to include transcription
-            include_transcription = np.random.rand() < self.transcription_rate
-
-            # Build the sequence parts
-            user_prefix = "<|im_start|>user\nAudio: "
-
-            if include_transcription:
-                # With transcription: <|im_start|>user\nAudio: <embeddings>\nTranscription: {user_text}<|im_end|>
-                user_suffix = f"\nTranscription: {user_text}<|im_end|>\n"
+            # Determine whether to include transcription based on mode
+            if self.mode == "random":
+                include_transcription = np.random.rand() < self.transcription_rate
+            elif self.mode == "with_both":
+                include_transcription = True
+            elif self.mode == "audio_only":
+                include_transcription = False
+            elif self.mode == "text_only":
+                include_transcription = True  # Text-only mode always has text
             else:
-                # Without transcription: <|im_start|>user\nAudio: <embeddings><|im_end|>
-                user_suffix = "<|im_end|>\n"
+                raise ValueError(f"Invalid mode: {self.mode}. Must be 'random', 'with_both', 'audio_only', or 'text_only'")
 
-            assistant_full = f"<|im_start|>assistant\n{assistant_text}<|im_end|>"
+            # Build the sequence parts based on mode
+            if self.mode == "text_only":
+                # Text only: <|im_start|>user\n{user_text}<|im_end|>
+                user_full = f"<|im_start|>user\n{user_text}<|im_end|>\n"
+                assistant_full = f"<|im_start|>assistant\n{assistant_text}<|im_end|>"
 
-            # Tokenize each part
-            user_prefix_ids = self.tokenizer.encode(user_prefix, add_special_tokens=False)
-            user_suffix_ids = self.tokenizer.encode(user_suffix, add_special_tokens=False)
-            assistant_ids = self.tokenizer.encode(assistant_full, add_special_tokens=False)
+                # Tokenize
+                user_ids = self.tokenizer.encode(user_full, add_special_tokens=False)
+                assistant_ids = self.tokenizer.encode(assistant_full, add_special_tokens=False)
 
-            # Get embeddings for text tokens
-            with torch.no_grad():
-                user_prefix_emb = self.model.language_model.get_input_embeddings()(
-                    torch.tensor(user_prefix_ids, device=self.model.device)
-                )
-                user_suffix_emb = self.model.language_model.get_input_embeddings()(
-                    torch.tensor(user_suffix_ids, device=self.model.device)
-                )
-                assistant_emb = self.model.language_model.get_input_embeddings()(
-                    torch.tensor(assistant_ids, device=self.model.device)
-                )
+                # Get embeddings for text tokens
+                with torch.no_grad():
+                    user_emb = self.model.language_model.get_input_embeddings()(
+                        torch.tensor(user_ids, device=self.model.language_model.device)
+                    )
+                    assistant_emb = self.model.language_model.get_input_embeddings()(
+                        torch.tensor(assistant_ids, device=self.model.language_model.device)
+                    )
 
-            # Concatenate embeddings: user_prefix + audio + user_suffix + assistant
-            inputs_embeds = torch.cat([
-                user_prefix_emb,
-                audio_emb,
-                user_suffix_emb,
-                assistant_emb
-            ], dim=0)
+                # Concatenate embeddings: user + assistant (no audio)
+                inputs_embeds = torch.cat([user_emb, assistant_emb], dim=0)
+
+                # Labels: mask user portion, only train on assistant
+                labels = torch.full((inputs_embeds.shape[0],), -100, dtype=torch.long)
+                labels[len(user_ids):] = torch.tensor(assistant_ids, dtype=torch.long)
+
+            else:
+                # Modes with audio: with_both, audio_only, random
+                audio_emb = audio_embeddings[i]  # [num_frames, lm_hidden_size]
+                num_audio_frames = audio_emb.shape[0]
+
+                user_prefix = "<|im_start|>user\nAudio: "
+
+                if include_transcription:
+                    # With transcription: <|im_start|>user\nAudio: <embeddings>\nTranscription: {user_text}<|im_end|>
+                    user_suffix = f"\nTranscription: {user_text}<|im_end|>\n"
+                else:
+                    # Without transcription: <|im_start|>user\nAudio: <embeddings><|im_end|>
+                    user_suffix = "<|im_end|>\n"
+
+                assistant_full = f"<|im_start|>assistant\n{assistant_text}<|im_end|>"
+
+                # Tokenize each part
+                user_prefix_ids = self.tokenizer.encode(user_prefix, add_special_tokens=False)
+                user_suffix_ids = self.tokenizer.encode(user_suffix, add_special_tokens=False)
+                assistant_ids = self.tokenizer.encode(assistant_full, add_special_tokens=False)
+
+                # Get embeddings for text tokens
+                with torch.no_grad():
+                    user_prefix_emb = self.model.language_model.get_input_embeddings()(
+                        torch.tensor(user_prefix_ids, device=self.model.language_model.device)
+                    )
+                    user_suffix_emb = self.model.language_model.get_input_embeddings()(
+                        torch.tensor(user_suffix_ids, device=self.model.language_model.device)
+                    )
+                    assistant_emb = self.model.language_model.get_input_embeddings()(
+                        torch.tensor(assistant_ids, device=self.model.language_model.device)
+                    )
+
+                # Concatenate embeddings: user_prefix + audio + user_suffix + assistant
+                inputs_embeds = torch.cat([
+                    user_prefix_emb,
+                    audio_emb,
+                    user_suffix_emb,
+                    assistant_emb
+                ], dim=0)
+
+                # Create labels
+                # Mask everything except assistant response
+                labels = torch.full((inputs_embeds.shape[0],), -100, dtype=torch.long)
+
+                # Only assistant tokens have labels
+                assistant_start_idx = len(user_prefix_ids) + num_audio_frames + len(user_suffix_ids)
+                labels[assistant_start_idx:] = torch.tensor(assistant_ids, dtype=torch.long)
 
             # Create attention mask (all 1s, no padding yet)
             attention_mask = torch.ones(inputs_embeds.shape[0], dtype=torch.long)
-
-            # Create labels
-            # Mask everything except assistant response
-            # user_prefix + audio + user_suffix are masked (-100)
-            # assistant response is not masked (use token IDs)
-            labels = torch.full((inputs_embeds.shape[0],), -100, dtype=torch.long)
-
-            # Only assistant tokens have labels
-            assistant_start_idx = len(user_prefix_ids) + num_audio_frames + len(user_suffix_ids)
-            labels[assistant_start_idx:] = torch.tensor(assistant_ids, dtype=torch.long)
 
             all_inputs_embeds.append(inputs_embeds)
             all_attention_masks.append(attention_mask)

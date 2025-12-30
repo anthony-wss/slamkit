@@ -24,6 +24,73 @@ from slamkit.utils.init_utils import init_wandb, init_compile
 logger = logging.getLogger(__name__)
 
 
+class WhisperInputTrainer(Trainer):
+    """
+    Custom Trainer for WhisperInputLM that supports multiple evaluation datasets.
+
+    Evaluates on three modes: with_both, audio_only, and text_only.
+    """
+
+    def __init__(self, *args, multi_eval_dataset=None, eval_collators=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.multi_eval_dataset = multi_eval_dataset
+        self.eval_collators = eval_collators or {}
+
+    def evaluation_loop(self, dataloader, description, prediction_loss_only=None, ignore_keys=None, metric_key_prefix="eval"):
+        """
+        Run evaluation on all three modes: with_both, audio_only, and text_only.
+
+        This overrides the default evaluation to run on multiple modes.
+        """
+        # If we have multi-mode evaluation configured, run all three modes
+        if self.multi_eval_dataset is not None and self.eval_collators:
+            all_metrics = {}
+            final_output = None
+
+            for mode in ["with_both", "audio_only", "text_only"]:
+                if mode in self.eval_collators:
+                    logger.info(f"Running evaluation in mode: {mode}")
+
+                    # Create dataloader for this mode
+                    from torch.utils.data import DataLoader
+                    mode_dataloader = DataLoader(
+                        self.multi_eval_dataset,
+                        batch_size=self.args.per_device_eval_batch_size,
+                        collate_fn=self.eval_collators[mode],
+                        num_workers=0,  # Must be 0 for GPU operations in collator
+                        pin_memory=False,  # Must be false since collator returns GPU tensors
+                    )
+
+                    # Run evaluation for this mode
+                    mode_output = super().evaluation_loop(
+                        mode_dataloader,
+                        description=f"Evaluation ({mode})",
+                        prediction_loss_only=prediction_loss_only,
+                        ignore_keys=ignore_keys,
+                        metric_key_prefix=f"eval_{mode}",
+                    )
+
+                    # Collect metrics
+                    if mode_output.metrics:
+                        all_metrics.update(mode_output.metrics)
+
+                    # Keep the last output for return
+                    final_output = mode_output
+
+            # Update the final output with all collected metrics
+            # This way the Trainer logs all metrics once
+            if final_output is not None:
+                final_output.metrics = all_metrics
+
+            return final_output
+
+        else:
+            # Fallback to default evaluation
+            return super().evaluation_loop(
+                dataloader, description, prediction_loss_only, ignore_keys, metric_key_prefix
+            )
+
+
 def load_whisper_input_dataset(cfg: DictConfig):
     """
     Load dataset from parquet files.
@@ -160,15 +227,41 @@ def main(cfg: DictConfig):
         trust_remote_code=True
     )
 
-    # Initialize data collator
-    logger.info("Initializing data collator...")
-    data_collator = WhisperInputDataCollator(
+    # Initialize data collators
+    logger.info("Initializing data collators...")
+
+    # Training collator: uses random mode with transcription_rate
+    train_collator = WhisperInputDataCollator(
         tokenizer=tokenizer,
         model=model,
         max_length=cfg.data.get("max_length", 2048),
+        mode="random",
         transcription_rate=cfg.data.get("transcription_rate", 0.5),
     )
-    logger.info(f"Transcription rate: {cfg.data.get('transcription_rate', 0.5)}")
+    logger.info(f"Training mode: random (transcription_rate: {cfg.data.get('transcription_rate', 0.5)})")
+
+    # Evaluation collators: three modes
+    eval_collators = {}
+    if dataset_dict.get("validation"):
+        eval_collators["with_both"] = WhisperInputDataCollator(
+            tokenizer=tokenizer,
+            model=model,
+            max_length=cfg.data.get("max_length", 2048),
+            mode="with_both",
+        )
+        eval_collators["audio_only"] = WhisperInputDataCollator(
+            tokenizer=tokenizer,
+            model=model,
+            max_length=cfg.data.get("max_length", 2048),
+            mode="audio_only",
+        )
+        eval_collators["text_only"] = WhisperInputDataCollator(
+            tokenizer=tokenizer,
+            model=model,
+            max_length=cfg.data.get("max_length", 2048),
+            mode="text_only",
+        )
+        logger.info("Created evaluation collators for: with_both, audio_only, text_only")
 
     # Initialize W&B if requested
     if cfg.get('logger') and cfg.logger.get('use_wandb', False):
@@ -190,14 +283,22 @@ def main(cfg: DictConfig):
 
     # Initialize trainer
     logger.info("Initializing trainer...")
-    trainer = Trainer(
+
+    trainer = WhisperInputTrainer(
         model=model,
         args=training_args,
         train_dataset=dataset_dict["train"],
-        eval_dataset=dataset_dict.get("validation"),
-        data_collator=data_collator,
+        eval_dataset=dataset_dict.get("validation"),  # Required by Trainer when eval_strategy is set
+        data_collator=train_collator,
         callbacks=callbacks,
+        multi_eval_dataset=dataset_dict.get("validation"),
+        eval_collators=eval_collators,
     )
+
+    if dataset_dict.get("validation"):
+        logger.info("Custom trainer initialized with multi-mode evaluation (with_both, audio_only, text_only)")
+    else:
+        logger.info("Trainer initialized (no validation dataset)")
 
     # Train
     logger.info("Starting training...")
