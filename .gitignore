@@ -10,7 +10,7 @@ example_slamomni/output
 example_slamomni/sft_data
 example_slamomni/sft_overfit_model
 example_slamomni/checkpoints
-**/*.npy
+!example_slamomni/sample.wav
 
 # slurm
 example_slamomni/**/*.err

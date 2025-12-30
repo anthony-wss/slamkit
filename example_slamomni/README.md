@@ -417,3 +417,17 @@ singularity exec --nv \
       training_args.per_device_train_batch_size=2 \
       +training_args.max_steps=10"
 ```
+
+#### 2. Inference
+
+```bash
+singularity exec --nv \
+  -B /work/u3937558/slamkit:/workspace \
+  -B /work/u3937558/data:/data \
+  -B /work/u3937558/.cache:/tmp/cache \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    export HF_DATASETS_CACHE=/tmp/cache/huggingface/datasets && \
+    export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
+    cd /workspace/example_slamomni && python test_whisper_input_model_inference.py"
+```
