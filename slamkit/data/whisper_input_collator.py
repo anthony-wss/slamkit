@@ -17,7 +17,8 @@ class WhisperInputDataCollator:
     Data collator for speech+text input -> text output training.
 
     Constructs sequences like:
-        <|im_start|>user\nAudio: <whisper_embeddings>\n{user_text}<|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
+        With transcription: <|im_start|>user\nAudio: <whisper_embeddings>\nTranscription: {user_text}<|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
+        Without transcription: <|im_start|>user\nAudio: <whisper_embeddings><|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
 
     Only the assistant_text portion has labels (rest is masked with -100).
     """
@@ -26,6 +27,7 @@ class WhisperInputDataCollator:
     model: Any  # WhisperInputLM
     max_length: int = 2048
     padding: str = "longest"
+    transcription_rate: float = 0.5  # Probability of including transcription
 
     def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
         """
@@ -79,13 +81,19 @@ class WhisperInputDataCollator:
             audio_emb = audio_embeddings[i]  # [num_frames, lm_hidden_size]
             num_audio_frames = audio_emb.shape[0]
 
-            # Construct text sequence
-            # Format: <|im_start|>user\nAudio: \n{user_text}<|im_end|>\n<|im_start|>assistant\n{assistant_text}<|im_end|>
-            # Note: We'll inject embeddings after "Audio: " token
+            # Randomly decide whether to include transcription
+            include_transcription = np.random.rand() < self.transcription_rate
 
             # Build the sequence parts
             user_prefix = "<|im_start|>user\nAudio: "
-            user_suffix = f"\n{user_text}<|im_end|>\n"
+
+            if include_transcription:
+                # With transcription: <|im_start|>user\nAudio: <embeddings>\nTranscription: {user_text}<|im_end|>
+                user_suffix = f"\nTranscription: {user_text}<|im_end|>\n"
+            else:
+                # Without transcription: <|im_start|>user\nAudio: <embeddings><|im_end|>
+                user_suffix = "<|im_end|>\n"
+
             assistant_full = f"<|im_start|>assistant\n{assistant_text}<|im_end|>"
 
             # Tokenize each part

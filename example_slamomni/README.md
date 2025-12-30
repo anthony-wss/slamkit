@@ -411,6 +411,7 @@ singularity exec --nv \
     cd /workspace && python cli/train_whisper_input.py \
       data.train_path='/data/*.parquet' \
       data.val_path='/data/*.parquet' \
+      data.transcription_rate=0.5 \
       model.whisper_model_name='openai/whisper-tiny' \
       model.downsample_k=5 \
       training_args.output_dir='example_slamomni/output/whisper_input' \

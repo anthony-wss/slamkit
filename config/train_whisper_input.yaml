@@ -20,6 +20,7 @@ data:
   val_path: null  # Path to validation parquet file(s)
   streaming: true  # Use streaming mode for large datasets
   max_length: 2048  # Maximum sequence length
+  transcription_rate: 0.5  # Probability of including transcription (0.0 = audio only, 1.0 = always include)
 
   # Column names in parquet
   user_text_column: "question"

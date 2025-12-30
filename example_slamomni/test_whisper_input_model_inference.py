@@ -60,7 +60,8 @@ class WhisperInputInference:
     def generate_response(
         self,
         audio_path: str,
-        user_text: str,
+        user_text: str = "",
+        include_transcription: bool = True,
         max_new_tokens: int = 512,
         temperature: float = 0.7,
         top_p: float = 0.9,
@@ -71,7 +72,8 @@ class WhisperInputInference:
 
         Args:
             audio_path: Path to user audio file
-            user_text: User's text input
+            user_text: User's text input (transcription)
+            include_transcription: Whether to include transcription in the prompt
             max_new_tokens: Maximum number of tokens to generate
             temperature: Sampling temperature (higher = more random)
             top_p: Nucleus sampling parameter
@@ -103,9 +105,15 @@ class WhisperInputInference:
         audio_emb = audio_embeddings[0]  # [num_frames, lm_hidden_size]
 
         # Construct prompt sequence with audio
-        # Format: <|im_start|>user\nAudio: <audio_embeddings>\n{user_text}<|im_end|>\n<|im_start|>assistant\n
         user_prefix = "<|im_start|>user\nAudio: "
-        user_suffix = f"\n{user_text}<|im_end|>\n"
+
+        if include_transcription:
+            # With transcription: <|im_start|>user\nAudio: <embeddings>\nTranscription: {user_text}<|im_end|>
+            user_suffix = f"\nTranscription: {user_text}<|im_end|>\n"
+        else:
+            # Without transcription: <|im_start|>user\nAudio: <embeddings><|im_end|>
+            user_suffix = "<|im_end|>\n"
+
         assistant_prefix = "<|im_start|>assistant\n"
 
         # Tokenize text parts
@@ -190,11 +198,38 @@ def test_inference():
     print("=" * 60)
     print()
 
-    # Generate response
+    # Test 1: With transcription (transcription_rate=1.0 behavior)
+    print("\n--- Test 1: WITH Transcription ---")
     try:
         result = inference.generate_response(
             audio_path=audio_path,
             user_text=user_text,
+            include_transcription=True,
+            max_new_tokens=256,
+            do_sample=True,
+            temperature=0.7,
+        )
+
+        # Display results
+        print(f"\n📝 Assistant Response:")
+        print(f"{result['text']}")
+        print()
+        print(f"📊 Statistics:")
+        print(f"  - Generated tokens: {result['num_tokens']}")
+        print()
+
+    except Exception as e:
+        print(f"\n❌ Error during generation: {e}")
+        import traceback
+        traceback.print_exc()
+
+    # Test 2: Without transcription (transcription_rate=0.0 behavior)
+    print("\n--- Test 2: WITHOUT Transcription (Audio Only) ---")
+    try:
+        result = inference.generate_response(
+            audio_path=audio_path,
+            user_text=user_text,  # Still provided but not used
+            include_transcription=False,
             max_new_tokens=256,
             do_sample=True,
             temperature=0.7,

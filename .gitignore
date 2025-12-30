@@ -10,7 +10,6 @@ example_slamomni/output
 example_slamomni/sft_data
 example_slamomni/sft_overfit_model
 example_slamomni/checkpoints
-!example_slamomni/sample.wav
 
 # slurm
 example_slamomni/**/*.err
@@ -192,3 +191,5 @@ outputs/
 dpo_data
 cli/wandb
 *.wav
+
+!example_slamomni/sample.wav

@@ -166,7 +166,9 @@ def main(cfg: DictConfig):
         tokenizer=tokenizer,
         model=model,
         max_length=cfg.data.get("max_length", 2048),
+        transcription_rate=cfg.data.get("transcription_rate", 0.5),
     )
+    logger.info(f"Transcription rate: {cfg.data.get('transcription_rate', 0.5)}")
 
     # Initialize W&B if requested
     if cfg.get('logger') and cfg.logger.get('use_wandb', False):
