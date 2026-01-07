@@ -10,6 +10,12 @@ example_slamomni/output
 example_slamomni/sft_data
 example_slamomni/sft_overfit_model
 example_slamomni/checkpoints
+example_slamomni/tokenizer_v*
+example_slamomni/pretrain_qwen3-0.6B_checkpoint
+*.onnx
+*.sif
+dev.ipynb
+*.png
 
 # slurm
 example_slamomni/**/*.err
