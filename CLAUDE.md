@@ -338,6 +338,60 @@ All scripts use Hydra configurations located in `config/`. Key config groups:
   - Supports GPU acceleration via CUDA Execution Provider (automatically uses CPU if CUDA unavailable)
   - Batch processing supported with good memory efficiency
 
+### WhisperInputLM Inference
+
+WhisperInputLM models process audio input (with optional text) to generate text responses. The model uses a frozen Whisper encoder with a trainable projector.
+
+**Inference with audio + text**:
+```bash
+singularity exec --nv \
+  -B $PWD:/workspace \
+  -B /work/u3937558/.cache:/tmp/cache \
+  pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    export HF_DATASETS_CACHE=/tmp/cache/huggingface/datasets && \
+    export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
+    cd /workspace && python cli/infer_whisper_input.py \
+    audio_path=./example_data/audio/audio1.flac \
+    model.checkpoint_path=./example_slamomni/output/whisper_input_v0.3/final_model \
+    text_input='Give me the transcription of this audio' include_transcription=true \
+    inference.max_new_tokens=256"
+```
+
+**Inference with audio only**:
+```bash
+singularity exec --nv \
+  -B $PWD:/workspace \
+  -B /work/u3937558/.cache:/tmp/cache \
+  pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    export HF_DATASETS_CACHE=/tmp/cache/huggingface/datasets && \
+    export TRANSFORMERS_CACHE=/tmp/cache/huggingface/transformers && \
+    cd /workspace && python cli/infer_whisper_input.py \
+    audio_path=./example_data/audio/audio1.flac \
+    model.checkpoint_path=./example_slamomni/output/whisper_input_v0.3/final_model \
+    inference.max_new_tokens=256"
+```
+
+**Save output to file**:
+```bash
+singularity exec --nv -B $PWD:/workspace pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "cd /workspace && python cli/infer_whisper_input.py audio_path=<AUDIO_FILE> model.checkpoint_path=<MODEL_PATH> inference.output_path=<OUTPUT_FILE>"
+```
+
+**Configuration options**:
+- `audio_path`: Path to input audio file (required)
+- `model.checkpoint_path`: Path to trained model checkpoint (required)
+- `text_input`: Optional transcription text to include in prompt
+- `include_transcription`: Whether to include text_input (default: true)
+- `inference.max_new_tokens`: Maximum tokens to generate (default: 512)
+- `inference.temperature`: Sampling temperature (default: 0.7)
+- `inference.top_p`: Nucleus sampling parameter (default: 0.9)
+- `inference.do_sample`: Use sampling vs greedy decoding (default: true)
+- `inference.output_path`: Optional file path to save generated text
+- `model.language_model_name`: Base model name (default: Qwen/Qwen3-0.6B, must match training)
+- `device`: Device to use (default: cuda)
+
 ### Evaluation
 - Generation config matches paper defaults
 - For non-DPO models, may want `metric.generate_kwargs.repetition_penalty=1.0`

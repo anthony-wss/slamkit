@@ -1,0 +1,19 @@
+# Configuration for WhisperInputLM inference
+
+defaults:
+  - inference: whisper_input_inference
+  - logger: print
+  - _self_
+
+# Model configuration
+model:
+  checkpoint_path: ???  # Required: path to trained model checkpoint
+  language_model_name: "Qwen/Qwen3-0.6B"  # Should match the base model used in training
+
+# Input configuration
+audio_path: ???  # Required: path to audio file for inference
+text_input: ""  # Optional: transcription text to include
+include_transcription: true  # Whether to include text_input in the prompt
+
+# Device configuration
+device: cuda
