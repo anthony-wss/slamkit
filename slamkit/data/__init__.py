@@ -1,2 +1,3 @@
 from .hf_dataset import init_dataset, init_preference_optimization_dataset, init_sft_dataset
 from .speech2speech_collator import Speech2SpeechDataCollator
+from .word_interleaved_collator import WordInterleavedDataCollator

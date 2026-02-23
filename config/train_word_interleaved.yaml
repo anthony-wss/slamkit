@@ -1,0 +1,43 @@
+# Configuration for training word-interleaved Speech-to-Speech language model
+# Each word's text tokens are immediately followed by its speech tokens (no modality markers)
+
+defaults:
+  - training_args: speech2speech_training_args
+  - logger: wandb
+  - _self_
+
+# Model configuration (same as speech2speech)
+model:
+  pretrained_model: null  # Set to checkpoint path to continue training
+  language_model_name: "Qwen/Qwen3-0.6B"
+  whisper_model_name: "openai/whisper-tiny"
+  downsample_k: 5  # Downsample Whisper output from 50Hz to 10Hz
+  projector_hidden_dim: 2048  # Hidden dimension for projector MLP
+  wavtokenizer_vocab_size: 4096  # WavTokenizer vocabulary size
+  freeze_language_model: false
+
+# Data configuration
+data:
+  train_path: "/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.2-train.jsonl"
+  bench_path: "/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.2-bench.jsonl"
+  audio_base_path: "/work/u3937558/s2s_data/NaturalVoices/audios_zipped/media/susmitha/HDD_14TB/NaturalVoices/podcasts_flac"
+  wavtokenizer_path: "/work/u3937558/auv-codec/outputs"
+  ctm_base_path: "/work/u3937558/nemo-nfa/outputs/ctm/words"  # Word-level forced alignment
+  streaming: false
+  max_length: 4096
+  max_context_turns: 3
+  wavtokenizer_frame_rate: 40
+  max_audio_cache_size: 5
+  max_wavtokenizer_cache_size: 20
+  max_ctm_cache_size: 50  # CTM files are small text files, cache more
+
+# Freeze base vocabulary embeddings (keep speech tokens trainable)
+freeze_text_embeddings: true
+
+# Continue training from checkpoint
+cont_training: false
+
+# W&B logging
+logger:
+  project: "natvoices2s-word-interleaved"
+  entity: null
