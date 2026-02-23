@@ -55,6 +55,45 @@ singularity exec --nv -B $PWD:/workspace pytorch_2.6.0-cuda12.4-cudnn9-devel.sif
 **Optional dependencies**: Some evaluation metrics require additional packages:
 - `nltk`: Required for `asr_perplexity` metric. Install with: `pip install nltk`
 
+### GPU and Singularity Usage on NCHC Cluster
+
+When running GPU workloads, follow these guidelines:
+
+**Key Principles:**
+1. **Only submit GPU jobs when GPU is actually needed** - Don't use GPU resources for tasks like checking packages, listing files, or downloading models.
+2. **Use srun to wrap GPU commands** - Since interactive sessions (`--pty`) don't persist through the Bash tool, wrap each command with srun directly.
+3. **Mount /work/u3937558 in singularity** - Use `-B /work/u3937558:/work/u3937558` to make all project files accessible inside the container.
+
+**Running a GPU command with singularity:**
+```bash
+srun --partition dev --gpus-per-node 1 --account MST114563 -N 1 -n 1 \
+  singularity exec --nv -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "source /work/u3937558/auv-codec/venv/bin/activate && python your_script.py"
+```
+
+**Running a CPU-only command in singularity (no GPU allocation):**
+```bash
+singularity exec -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "source /work/u3937558/auv-codec/venv/bin/activate && pip list"
+```
+
+**Testing GPU availability:**
+```bash
+srun --partition dev --gpus-per-node 1 --account MST114563 -N 1 -n 1 \
+  singularity exec --nv -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "PYTHONNOUSERSITE=1 python3 -c \"import torch; print('CUDA:', torch.cuda.is_available())\""
+```
+
+**Important notes:**
+- The venv at `/work/u3937558/auv-codec/venv` was created inside the singularity container, so it must be used from within singularity (it links to `/opt/conda/bin/python3` which only exists inside the container).
+- Use `--nv` flag with singularity to enable GPU access.
+- The singularity image is: `/work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif`
+- Account for job submission: `MST114563`
+- To check running jobs: `squeue -u u3937558`
+
 ### Running Commands
 
 All Python commands should be run inside the container:
@@ -79,16 +118,16 @@ singularity exec --nv \
       cd /workspace && python -m pytest tests/"
 
 # Run all tests excluding slow ones
-python -m pytest tests/ -m 'not slow'"
+python -m pytest tests/ -m 'not slow'
 
 # Run a specific test file
-python -m pytest tests/test_cosyvoice_unit.py"
+python -m pytest tests/test_cosyvoice_unit.py
 
 # Run with verbose output
-python -m pytest tests/ -v"
+python -m pytest tests/ -v
 
 # Run a specific test
-pytest python -m tests/test_cosyvoice_unit.py::TestCosyVoiceFeatureExtractor::test_initialization -v"
+python -m pytest tests/test_cosyvoice_unit.py::TestCosyVoiceFeatureExtractor::test_initialization -v
 ```
 
 **Test organization**:
@@ -168,77 +207,25 @@ singularity exec --nv -B $PWD:/workspace pytorch_2.6.0-cuda12.4-cudnn9-devel.sif
   bash -c "cd /workspace && python cli/preference_alignment_train.py data.train_path=<DATA>.jsonl model.pretrained_model=<MODEL_PATH>"
 ```
 
-### Supervised Fine-Tuning (SFT)
+### SlamOmni (Text-then-Speech & Speech-Input Models)
 
-**Note**: SFT support is newly added to SlamKit to enable speech-text joint training on instruction-following dialogues.
+For advanced SFT workflows including:
+- **Text-then-Speech models**: Generate text followed by CosyVoice speech tokens
+- **WhisperInputLM**: Process audio input to generate text responses (speech-input, text-output)
+- Full-scale training examples (463k samples)
+- Token-to-WAV conversion via CosyVoice decoder
+- MMLU evaluation integration
 
-SFT enables training on instruction-following dialogues with both speech and text modalities. The pipeline processes conversation pairs (user → assistant) into training-ready tokens with proper label masking.
+See [`example_slamomni/README.md`](example_slamomni/README.md) for detailed documentation.
 
-**Input data format** (JSONL with conversation pairs):
-```json
-{"user_text": "Hello, how are you", "user_audio_path": "path/to/user.flac", "assistant_text": "I'm fine, thank you.", "assistant_audio_path": "path/to/assistant.flac"}
-```
-
-**Pipeline structure**:
-```
-audio/ + sft_test.jsonl → sft_features.jsonl → sft_tokens.jsonl
-```
-
-1. **Extract SFT features** - Process both user and assistant audio:
+**Quick reference - WhisperInputLM training:**
 ```bash
 singularity exec --nv -B $PWD:/workspace pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
-  bash -c "cd /workspace && python cli/extract_sft_features.py data_path=<SFT_DATA>.jsonl out_path=<OUTPUT>.jsonl batch_size=8 tokeniser=unit_hubert_25"
+  bash -c "cd /workspace && python cli/train_whisper_input.py \
+    data.train_path='<PARQUET_FILES>' \
+    model.whisper_model_name='openai/whisper-tiny' \
+    training_args.output_dir='<OUTPUT_DIR>'"
 ```
-
-**Input**: JSONL file with `user_text`, `user_audio_path`, `assistant_text`, `assistant_audio_path` fields
-**Output**: JSONL file with added `user_audio` and `assistant_audio` feature fields (units and durations)
-
-2. **Prepare SFT tokens** - Create ChatML-formatted training sequences:
-```bash
-singularity exec --nv -B $PWD:/workspace pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
-  bash -c "cd /workspace && python cli/prepare_sft_tokens.py data_path=<SFT_FEATURES>.jsonl out_path=<OUTPUT>.jsonl"
-```
-
-**Input**: JSONL file from step 1 with extracted features
-**Output**: Training-ready JSONL with `input_ids`, `labels`, and `attention_mask`
-
-**Key features**:
-- **ChatML formatting**: Sequences formatted as `<|im_start|>user\n{text}\n{audio}<|im_end|>\n<|im_start|>assistant\n{text}\n{audio}<|im_end|>`
-- **Token order**: user text → user audio → assistant text → assistant audio
-- **Label masking**: User portion masked with -100 (no loss), only assistant responses contribute to training loss
-- **Tokenizer**: Uses `interleaved_hubert_25` tokenizer for speech-text handling
-
-**Notes**:
-- The script automatically adds special tokens (`<|im_start|>`, `<|im_end|>`) to the tokenizer vocabulary
-- Handles different text tokenizers (e.g., Qwen, OPT) with proper newline encoding
-- Output file is ready for standard HuggingFace training pipeline
-
-3. **Train SFT model** - Fine-tune a model on SFT data:
-```bash
-singularity exec --nv -B $PWD:/workspace pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
-  bash -c "cd /workspace && python cli/train_sft.py data.train_path=<SFT_TOKENS>.jsonl data.val_path=<SFT_TOKENS>.jsonl training_args.output_dir=<OUTPUT_DIR>"
-```
-
-**Input**: Training-ready JSONL from step 2 with `input_ids`, `labels`, `attention_mask`
-**Output**: Fine-tuned model saved to `training_args.output_dir`
-
-**Key features**:
-- **Model initialization**: Uses TWIST initialization to adapt Qwen/Qwen3-0.6B vocabulary for speech tokens
-- **Label masking**: Automatically handled - only computes loss on assistant responses (labels with -100 are ignored)
-- **Vocab size**: Auto-determined from dataset (includes text tokens + special tokens like `<|im_start|>`, `<|im_end|>`)
-- **Training args**: Configurable via `config/training_args/sft_training_args.yaml`
-
-**Default training settings**:
-- Base model: Qwen/Qwen3-0.6B with TWIST initialization
-- Learning rate: 2e-5 with cosine schedule
-- Batch size: 4 per device, gradient accumulation: 4 (effective batch size: 16)
-- Epochs: 3
-- Precision: bfloat16
-
-**Notes**:
-- The model uses TWIST initialization (`twist_init: true`) to initialize new token embeddings from the base model's vocabulary distribution
-- Set `pretrained_model: null` in model config to create a fresh model with TWIST (not load an existing SFT checkpoint)
-- For custom training settings, override via command line: `training_args.learning_rate=1e-5 training_args.num_train_epochs=5`
 
 ## Architecture Overview
 
@@ -338,9 +325,11 @@ All scripts use Hydra configurations located in `config/`. Key config groups:
   - Supports GPU acceleration via CUDA Execution Provider (automatically uses CPU if CUDA unavailable)
   - Batch processing supported with good memory efficiency
 
-### WhisperInputLM Inference
+### WhisperInputLM
 
 WhisperInputLM models process audio input (with optional text) to generate text responses. The model uses a frozen Whisper encoder with a trainable projector.
+
+**Training**: See [`example_slamomni/README.md`](example_slamomni/README.md) for training documentation.
 
 **Inference with audio + text**:
 ```bash

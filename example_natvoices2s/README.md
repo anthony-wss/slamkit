@@ -1,0 +1,228 @@
+# NatVoiceS2S: Speech-to-Speech Training
+
+This directory contains scripts and configuration for training a speech-to-speech model on the NatVoiceS2S dataset.
+
+## Setup Requirements
+
+Before running training, ensure the following setup is completed on the **login node** (compute nodes cannot access the internet):
+
+### 1. Install Dependencies
+
+```bash
+singularity exec -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "source /work/u3937558/auv-codec/venv/bin/activate && \
+    pip install hydra-core omegaconf onnxruntime openai-whisper && \
+    pip install -e /work/u3937558/slamkit"
+```
+
+### 2. Pre-download HuggingFace Models
+
+Compute nodes on NCHC cannot access HuggingFace. Download models on login node first:
+
+```bash
+singularity exec -B /work/u3937558:/work/u3937558 \
+  -B /work/u3937558/.cache:/tmp/cache \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    export SSL_CERT_FILE=/work/u3937558/slamkit/cacert.pem && \
+    source /work/u3937558/auv-codec/venv/bin/activate && \
+    python -c \"
+from transformers import AutoTokenizer, AutoModelForCausalLM, WhisperModel, WhisperProcessor
+print('Downloading Qwen/Qwen3-0.6B...')
+AutoTokenizer.from_pretrained('Qwen/Qwen3-0.6B', trust_remote_code=True)
+AutoModelForCausalLM.from_pretrained('Qwen/Qwen3-0.6B', trust_remote_code=True)
+print('Downloading openai/whisper-tiny...')
+WhisperProcessor.from_pretrained('openai/whisper-tiny')
+WhisperModel.from_pretrained('openai/whisper-tiny')
+print('All models downloaded!')
+\""
+```
+
+## Overview
+
+**Task:** Multi-turn speech conversation modeling
+- **Input:** Context audio turns (Whisper embeddings) + user audio input
+- **Output:** Text response + WavTokenizer speech tokens
+
+**Training Format:**
+```
+<|im_start|>model
+Audio: [whisper_embeddings]
+{context_text}<|im_end|>
+<|im_start|>user
+Audio: [whisper_embeddings]
+{user_text}<|im_end|>
+<|im_start|>assistant
+<text>{response_text}</text>
+<speech><W123><W456>...</speech><|im_end|>
+```
+
+## Data
+
+- **Training data:** `/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset-train.jsonl` (70,586 samples)
+- **Evaluation data:** `/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset-bench.jsonl`
+- **Audio files:** `/work/u3937558/s2s_data/NaturalVoices/.../podcasts_flac/MSP-PODCAST_XXXX.flac`
+- **WavTokenizer tokens:** `/work/u3937558/auv-codec/outputs/MSP-PODCAST_XXXX.pt` (pre-extracted)
+
+## Vocabulary Configuration
+
+- **Base vocabulary:** 151,669 tokens (Qwen/Qwen3-0.6B tokenizer)
+- **Modality tokens:** 4 tokens (`<text>`, `</text>`, `<speech>`, `</speech>`)
+- **WavTokenizer tokens:** 4,096 tokens (`<W0>` to `<W4095>`)
+- **Total vocabulary:** 155,769 tokens
+
+## Training
+
+### Quick Start (2 GPUs)
+
+```bash
+sbatch run_train.sh
+```
+
+### Manual Training
+
+```bash
+singularity exec --nv \
+  --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  -B /work/u3937558:/work/u3937558 \
+  -B /work/u3937558/slamkit:/workspace \
+  -B /work/u3937558/.cache:/tmp/cache \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/tmp/cache/huggingface && \
+    cd /workspace && \
+    torchrun --nproc_per_node=2 --master_port=29500 \
+    cli/train_speech2speech.py \
+      training_args.output_dir='example_natvoices2s/checkpoints/v0.1' \
+      training_args.num_train_epochs=1"
+```
+
+### Single GPU Debug Run
+
+```bash
+singularity exec --nv \
+  -B /work/u3937558:/work/u3937558 \
+  -B /work/u3937558/slamkit:/workspace \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "cd /workspace && \
+    python cli/train_speech2speech.py \
+      training_args.output_dir='example_natvoices2s/checkpoints/debug' \
+      data.streaming=false \
+      +training_args.max_steps=100 \
+      training_args.logging_steps=5"
+```
+
+## Model Architecture
+
+```
+Audio Input → Frozen Whisper Encoder → Downsample (5x) → Trainable Projector → LM Embeddings
+                                                                                    ↓
+Text Input → LM Embeddings ─────────────────────────────────────────────────────────→ Language Model
+                                                                                    ↓
+                                                            Output: Text + WavTokenizer Speech Tokens
+```
+
+**Components:**
+- **Whisper Encoder:** Frozen (openai/whisper-tiny)
+- **Audio Projector:** Trainable 2-layer MLP (2560 → 2048 → 1024)
+- **Language Model:** Qwen/Qwen3-0.6B with extended vocabulary
+- **Frozen:** Base text vocabulary embeddings (via gradient hooks)
+- **Trainable:** Modality tokens + WavTokenizer tokens + Audio projector + LM parameters
+
+## Hyperparameters
+
+| Parameter | Value |
+|-----------|-------|
+| Batch size (per device) | 2 |
+| Gradient accumulation | 8 |
+| Effective batch size | 32 (2 GPUs) |
+| Learning rate | 2e-5 |
+| Scheduler | cosine |
+| Warmup ratio | 0.1 |
+| Max sequence length | 4096 |
+| Max context turns | 3 |
+| Precision | bfloat16 |
+| Gradient checkpointing | enabled |
+
+## Files
+
+| File | Description |
+|------|-------------|
+| `run_train.sh` | SLURM training script (2 GPUs, torchrun) |
+| `checkpoints/` | Model checkpoints |
+| `logs/` | Training logs |
+
+## Key Implementation Files
+
+| File | Description |
+|------|-------------|
+| `slamkit/model/speech2speech_lm.py` | Model with Whisper encoder + extended LM |
+| `slamkit/data/speech2speech_collator.py` | Multi-turn audio data collator |
+| `cli/train_speech2speech.py` | Training script |
+| `config/train_speech2speech.yaml` | Main config |
+| `config/training_args/speech2speech_training_args.yaml` | Training hyperparameters |
+
+## Notes
+
+- **WavTokenizer frame rate:** 40Hz (token_index = seconds * 40)
+- **Whisper frame rate:** 50Hz → 10Hz after downsampling (downsample_k=5)
+- **Audio caching:** WavTokenizer tokens are cached by podcast_id for efficiency
+- **Failed audio:** 22 podcasts have corrupted FLAC files (listed in `/work/u3937558/auv-codec/outputs/failed.json`)
+
+## Known Issues and Fixes
+
+### 1. Compute nodes cannot access HuggingFace
+**Problem:** NCHC compute nodes have no internet access, causing model download failures.
+
+**Solution:**
+- Pre-download models on login node (see Setup Requirements above)
+- Set offline mode environment variables in training script:
+  ```bash
+  export HF_HUB_OFFLINE=1
+  export TRANSFORMERS_OFFLINE=1
+  ```
+
+### 2. Gradient checkpointing not supported
+**Problem:** `ValueError: Speech2SpeechLM does not support gradient checkpointing`
+
+**Solution:** Disabled in config (`gradient_checkpointing: false`). Future work: implement `gradient_checkpointing_enable()` method in Speech2SpeechLM.
+
+### 3. Missing Python dependencies
+**Problem:** `ModuleNotFoundError` for hydra, onnxruntime, or whisper.
+
+**Solution:** Install required packages in the venv:
+```bash
+pip install hydra-core omegaconf onnxruntime openai-whisper
+pip install -e /work/u3937558/slamkit
+```
+
+### 4. Corrupted FLAC files
+**Problem:** Some samples fail with `Error: flac decoder lost sync`
+
+**Solution:** These samples are automatically skipped during training. 22 podcasts are affected (see `/work/u3937558/auv-codec/outputs/failed.json`).
+
+### 5. SSL certificate errors
+**Problem:** `FileNotFoundError` for SSL_CERT_FILE when downloading models.
+
+**Solution:** Download `cacert.pem` and set the environment variable:
+```bash
+wget https://curl.se/ca/cacert.pem -O /work/u3937558/slamkit/cacert.pem
+export SSL_CERT_FILE=/work/u3937558/slamkit/cacert.pem
+```
+
+### 6. wandb not installed
+**Problem:** `AttributeError: module 'wandb' has no attribute 'init'` or `RuntimeError: WandbCallback requires wandb to be installed`.
+
+**Solution:** Either install wandb properly or disable wandb logging:
+```bash
+# Option A: Install wandb
+pip install wandb
+
+# Option B: Remove wandb config from run_train.sh (already done in current version)
+# The current run_train.sh uses print logger by default
+```
+
+### 7. Output directory already exists
+**Problem:** `ValueError: output_dir already exists` when re-running training.
+
+**Solution:** The current `run_train.sh` includes a timestamp in the output directory name (e.g., `v0.1_20260219_120000`) to avoid conflicts.
