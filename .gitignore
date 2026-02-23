@@ -17,6 +17,11 @@ example_slamomni/pretrain_qwen3-0.6B_checkpoint
 dev.ipynb
 *.png
 
+# example_natvoices2s
+example_natvoices2s/checkpoints
+example_natvoices2s/logs
+scripts/check_audios/logs
+
 # slurm
 example_slamomni/**/*.err
 example_slamomni/**/*.out

@@ -1,0 +1,42 @@
+# Configuration for training Speech-to-Speech language model on NatVoiceS2S dataset
+
+defaults:
+  - training_args: speech2speech_training_args
+  - logger: wandb
+  - _self_
+
+# Model configuration
+model:
+  pretrained_model: null  # Set to checkpoint path to continue training
+  language_model_name: "Qwen/Qwen3-0.6B"
+  whisper_model_name: "openai/whisper-tiny"  # or "openai/whisper-large-v3-turbo"
+  downsample_k: 5  # Downsample Whisper output from 50Hz to 10Hz
+  projector_hidden_dim: 2048  # Hidden dimension for projector MLP
+  wavtokenizer_vocab_size: 4096  # WavTokenizer vocabulary size
+  freeze_language_model: false  # Whether to freeze the language model
+
+# Data configuration
+# v0.2: Filtered dataset with 33 corrupted FLAC files removed (see scripts/check_audios/README.md)
+data:
+  train_path: "/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.2-train.jsonl"
+  bench_path: "/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.2-bench.jsonl"
+  audio_base_path: "/work/u3937558/s2s_data/NaturalVoices/audios_zipped/media/susmitha/HDD_14TB/NaturalVoices/podcasts_flac"
+  wavtokenizer_path: "/work/u3937558/auv-codec/outputs"
+  streaming: false
+  max_length: 4096  # Maximum sequence length
+  max_context_turns: 3  # Maximum number of context turns to include
+  wavtokenizer_frame_rate: 40  # WavTokenizer frame rate in Hz
+  # Cache size limits (to prevent OOM with large audio files)
+  max_audio_cache_size: 5  # Max number of audio files to cache per process
+  max_wavtokenizer_cache_size: 20  # Max number of WavTokenizer token files to cache
+
+# Freeze base vocabulary embeddings (keep speech tokens trainable)
+freeze_text_embeddings: true
+
+# Continue training from checkpoint
+cont_training: false
+
+# W&B logging configuration (override defaults from logger/wandb.yaml)
+logger:
+  project: "natvoices2s"
+  entity: null  # Uses default entity from wandb login

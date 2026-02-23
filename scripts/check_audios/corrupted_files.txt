@@ -1,0 +1,36 @@
+# Corrupted FLAC files found on 2026-02-23 10:54:19
+# Total: 33 files
+#
+0069	Error : flac decoder lost sync.
+0103	Error : flac decoder lost sync.
+0187	Error : unknown error in flac decoder.
+0203	Error : flac decoder lost sync.
+0236	Error : flac decoder lost sync.
+0286	Error : flac decoder lost sync.
+0625	Error : flac decoder lost sync.
+0666	Error : flac decoder lost sync.
+0746	Error : flac decoder lost sync.
+0759	Error : flac decoder lost sync.
+0963	Error : unknown error in flac decoder.
+0989	Error : flac decoder lost sync.
+1082	Error : flac decoder lost sync.
+1589	Error : unknown error in flac decoder.
+1731	Error : flac decoder lost sync.
+1902	Error : flac decoder lost sync.
+2040	Error : flac decoder lost sync.
+2104	Error : flac decoder lost sync.
+2514	Error : flac decoder lost sync.
+2707	Error : flac decoder lost sync.
+2888	Error : unknown error in flac decoder.
+3008	Error : flac decoder lost sync.
+3080	Error : flac decoder lost sync.
+3442	Error : flac decoder lost sync.
+3650	Error : flac decoder lost sync.
+4378	Error : flac decoder lost sync.
+4527	Error : flac decoder lost sync.
+4797	Error : flac decoder lost sync.
+5261	Error : flac decoder lost sync.
+5903	Error : unknown error in flac decoder.
+5966	Error : flac decoder lost sync.
+5989	Error : flac decoder lost sync.
+6011	Error : flac decoder lost sync.
