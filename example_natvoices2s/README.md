@@ -8,28 +8,50 @@ Before running training, ensure the following setup is completed on the **login 
 
 ### 1. Install Dependencies
 
+All packages install to `~/.local/` which persists across sessions inside the singularity container.
+
 ```bash
+# Install slamkit and core dependencies
 singularity exec -B /work/u3937558:/work/u3937558 \
   /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
-  bash -c "source /work/u3937558/auv-codec/venv/bin/activate && \
-    pip install hydra-core omegaconf onnxruntime openai-whisper && \
-    pip install -e /work/u3937558/slamkit"
+  bash -c "cd /work/u3937558/slamkit && pip install -e ."
+
+# Install additional required packages
+singularity exec -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  pip install onnxruntime openai-whisper wandb
 ```
 
-### 2. Pre-download HuggingFace Models
+### 2. SSL Certificate
 
-Compute nodes on NCHC cannot access HuggingFace. Download models on login node first:
+The singularity container lacks proper SSL certificates. Download `cacert.pem` once:
 
 ```bash
-singularity exec -B /work/u3937558:/work/u3937558 \
+wget https://curl.se/ca/cacert.pem -O /work/u3937558/slamkit/cacert.pem
+```
+
+### 3. Create Cache Directory
+
+```bash
+mkdir -p /work/u3937558/.cache
+```
+
+### 4. Pre-download HuggingFace Models
+
+Compute nodes on NCHC cannot access HuggingFace. Download models on the login node first:
+
+```bash
+singularity exec \
+  --env SSL_CERT_FILE=/workspace/cacert.pem \
+  -B /work/u3937558:/work/u3937558 \
+  -B /work/u3937558/slamkit:/workspace \
   -B /work/u3937558/.cache:/tmp/cache \
   /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
   bash -c "export HF_HOME=/tmp/cache/huggingface && \
-    export SSL_CERT_FILE=/work/u3937558/slamkit/cacert.pem && \
-    source /work/u3937558/auv-codec/venv/bin/activate && \
     python -c \"
-from transformers import AutoTokenizer, AutoModelForCausalLM, WhisperModel, WhisperProcessor
+from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM, WhisperModel, WhisperProcessor
 print('Downloading Qwen/Qwen3-0.6B...')
+AutoConfig.from_pretrained('Qwen/Qwen3-0.6B', trust_remote_code=True)
 AutoTokenizer.from_pretrained('Qwen/Qwen3-0.6B', trust_remote_code=True)
 AutoModelForCausalLM.from_pretrained('Qwen/Qwen3-0.6B', trust_remote_code=True)
 print('Downloading openai/whisper-tiny...')
@@ -74,7 +96,7 @@ Audio: [whisper_embeddings]
 
 ## Training
 
-### Quick Start (2 GPUs)
+### Quick Start (16 GPUs, 2 nodes)
 
 ```bash
 sbatch run_train.sh
@@ -135,7 +157,7 @@ Text Input → LM Embeddings ─────────────────
 |-----------|-------|
 | Batch size (per device) | 2 |
 | Gradient accumulation | 8 |
-| Effective batch size | 32 (2 GPUs) |
+| Effective batch size | 256 (16 GPUs) |
 | Learning rate | 2e-5 |
 | Scheduler | cosine |
 | Warmup ratio | 0.1 |
@@ -148,7 +170,7 @@ Text Input → LM Embeddings ─────────────────
 
 | File | Description |
 |------|-------------|
-| `run_train.sh` | SLURM training script (2 GPUs, torchrun) |
+| `run_train.sh` | SLURM training script (16 GPUs across 2 nodes, torchrun) |
 | `checkpoints/` | Model checkpoints |
 | `logs/` | Training logs |
 
@@ -234,12 +256,14 @@ Refactor the collator to only return CPU tensors (raw audio waveforms + token ID
 **Solution:** Disabled in config (`gradient_checkpointing: false`). Future work: implement `gradient_checkpointing_enable()` method in Speech2SpeechLM.
 
 ### 3. Missing Python dependencies
-**Problem:** `ModuleNotFoundError` for hydra, onnxruntime, or whisper.
+**Problem:** `ModuleNotFoundError` for hydra, onnxruntime, whisper, or wandb.
 
-**Solution:** Install required packages in the venv:
+**Solution:** Install required packages inside the singularity container (see Setup Requirements above):
 ```bash
-pip install hydra-core omegaconf onnxruntime openai-whisper
-pip install -e /work/u3937558/slamkit
+singularity exec -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "cd /work/u3937558/slamkit && pip install -e . && \
+    pip install onnxruntime openai-whisper wandb"
 ```
 
 ### 4. Corrupted FLAC files
