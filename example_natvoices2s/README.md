@@ -169,6 +169,52 @@ Text Input → LM Embeddings ─────────────────
 - **Audio caching:** WavTokenizer tokens are cached by podcast_id for efficiency
 - **Failed audio:** 22 podcasts have corrupted FLAC files (listed in `/work/u3937558/auv-codec/outputs/failed.json`)
 
+## Future Work: Data Loading Performance
+
+### Problem
+
+Training speed is bottlenecked by `dataloader_num_workers=0`. The current `Speech2SpeechDataCollator` performs GPU operations inside the collator function:
+
+1. **Whisper encoder forward pass** (`model.extract_whisper_embeddings()`) — runs on GPU
+2. **Embedding table lookups** (`model.get_input_embeddings()`) — runs on GPU
+3. **Audio file I/O** (`torchaudio.load()`) — CPU-bound
+
+Because PyTorch dataloader workers are separate processes that cannot access the main process's GPU memory, `num_workers` must be 0. This means all audio loading, Whisper encoding, and embedding lookups happen sequentially in the main training process, leaving GPUs idle during data preparation.
+
+### Proposed Fix: Decouple CPU and GPU Work in the Collator
+
+Refactor the collator to only return CPU tensors (raw audio waveforms + token IDs), and move GPU operations into the model's `forward()` method:
+
+**Step 1: Collator returns CPU-only data**
+- Load audio segments from disk (CPU) — this is the part that benefits from `num_workers > 0`
+- Load WavTokenizer `.pt` tokens (CPU)
+- Return: raw audio waveforms, sample rates, token ID sequences, label sequences
+
+**Step 2: Model `forward()` handles GPU operations**
+- Run Whisper encoder on batched audio waveforms
+- Look up embeddings for token IDs via `get_input_embeddings()`
+- Concatenate Whisper embeddings + token embeddings into `inputs_embeds`
+- Compute loss
+
+**Step 3: Enable parallel data loading**
+- Set `dataloader_num_workers=4` (or 8) for parallel audio I/O
+- Set `dataloader_pin_memory=true` for faster CPU→GPU transfer
+- Optionally set `dataloader_prefetch_factor=2` to prefetch batches
+
+### Expected Impact
+
+- Audio I/O parallelized across worker processes
+- GPU stays busy with compute while workers prefetch next batch
+- Estimated 2-4x throughput improvement depending on audio loading overhead
+
+### Files to Modify
+
+| File | Changes |
+|------|---------|
+| `slamkit/data/speech2speech_collator.py` | Return raw audio + token IDs instead of GPU embeddings |
+| `slamkit/model/speech2speech_lm.py` | Accept raw audio in `forward()`, run Whisper + embedding lookup there |
+| `config/training_args/speech2speech_training_args.yaml` | Set `dataloader_num_workers: 4`, `dataloader_pin_memory: true` |
+
 ## Known Issues and Fixes
 
 ### 1. Compute nodes cannot access HuggingFace
