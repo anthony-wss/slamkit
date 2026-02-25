@@ -1,0 +1,21 @@
+model:
+  checkpoint_path: ???
+
+data:
+  bench_path: /work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.3-bench.jsonl
+  audio_base_path: /work/u3937558/s2s_data/NaturalVoices/audios_zipped/media/susmitha/HDD_14TB/NaturalVoices/podcasts_flac
+  sample_index: 0
+  max_context_turns: 3
+
+wavtokenizer:
+  config_path: WavTokenizer/configs/wavtokenizer_smalldata_frame40_3s_nq1_code4096_dim512_kmeans200_attn.yaml
+  model_path: WavTokenizer/wavtokenizer_large_unify_600_24k.ckpt
+
+inference:
+  max_new_tokens: 500
+  do_sample: true
+  temperature: 0.8
+  top_p: 0.9
+
+output_dir: ./generated_s2s/
+device: cuda
