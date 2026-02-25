@@ -223,21 +223,25 @@ class Speech2SpeechLM(PreTrainedModel):
         print(f"Frozen params: {all_params - trainable_params:,}")
         print(f"Trainable %: {100 * trainable_params / all_params:.2f}%\n")
 
-    @torch.inference_mode()
-    def extract_whisper_embeddings(
+    @torch.no_grad()
+    def extract_whisper_features(
         self,
         audio_arrays: List,
         sample_rates: List[int],
     ) -> torch.Tensor:
         """
-        Extract and project Whisper embeddings from audio.
+        Extract and downsample Whisper features without projection.
+
+        The projection step is intentionally omitted so that the trainable
+        audio_projector can be called inside forward() where DDP can track
+        its gradients.
 
         Args:
             audio_arrays: List of audio waveforms (numpy arrays or lists)
             sample_rates: List of sample rates
 
         Returns:
-            Projected embeddings of shape [batch_size, num_frames, lm_hidden_size]
+            Downsampled features of shape [batch_size, num_frames, whisper_hidden_size * downsample_k]
         """
         import numpy as np
         import torchaudio
@@ -275,9 +279,8 @@ class Speech2SpeechLM(PreTrainedModel):
 
         input_features = inputs.input_features.to(self.language_model.device)
 
-        # Extract encoder outputs
-        with torch.no_grad():
-            encoder_outputs = self.whisper_model.encoder(input_features).last_hidden_state
+        # Extract encoder outputs (frozen Whisper)
+        encoder_outputs = self.whisper_model.encoder(input_features).last_hidden_state
 
         # Downsample by factor K
         batch_size, seq_len, hidden_dim = encoder_outputs.shape
@@ -290,10 +293,29 @@ class Speech2SpeechLM(PreTrainedModel):
         # Reshape: [B, T//K, K, D] -> [B, T//K, K*D]
         downsampled = encoder_outputs.unfold(1, self.downsample_k, self.downsample_k).flatten(2)
 
-        # Project to LM embedding space
-        projected = self.audio_projector(downsampled)
+        return downsampled
 
-        return projected
+    @torch.no_grad()
+    def extract_whisper_embeddings(
+        self,
+        audio_arrays: List,
+        sample_rates: List[int],
+    ) -> torch.Tensor:
+        """
+        Extract, downsample, and project Whisper embeddings (convenience for inference).
+
+        For training, use extract_whisper_features() in the collator and let
+        forward() apply the projector so gradients flow correctly.
+
+        Args:
+            audio_arrays: List of audio waveforms (numpy arrays or lists)
+            sample_rates: List of sample rates
+
+        Returns:
+            Projected embeddings of shape [batch_size, num_frames, lm_hidden_size]
+        """
+        features = self.extract_whisper_features(audio_arrays, sample_rates)
+        return self.audio_projector(features)
 
     def forward(
         self,
@@ -301,13 +323,37 @@ class Speech2SpeechLM(PreTrainedModel):
         attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
         inputs_embeds: Optional[torch.Tensor] = None,
+        audio_features: Optional[torch.Tensor] = None,
+        audio_batch_indices: Optional[torch.Tensor] = None,
+        audio_seq_positions: Optional[torch.Tensor] = None,
         **kwargs
     ):
         """
         Forward pass. Can accept either input_ids or inputs_embeds.
 
-        For training, the data collator will provide inputs_embeds with audio injected.
+        For training, the data collator provides:
+          - inputs_embeds: text embeddings with zeros at audio positions
+          - audio_features: raw Whisper features [N, feat_dim]
+          - audio_batch_indices: batch index for each audio frame [N]
+          - audio_seq_positions: sequence position for each audio frame [N]
+
+        The audio_projector is applied here (inside forward) so that DDP
+        can track its gradients for proper synchronization.
         """
+        # Apply trainable audio projector and splice into inputs_embeds
+        if audio_features is not None and audio_features.numel() > 0:
+            projected = self.audio_projector(audio_features)  # [N, lm_hidden_size]
+
+            B, L, D = inputs_embeds.shape
+            # Build dense tensor with projected audio at the right positions
+            flat_idx = (audio_batch_indices * L + audio_seq_positions).unsqueeze(1).expand(-1, D)
+            projected_dense = torch.zeros(
+                B * L, D, device=projected.device, dtype=projected.dtype
+            ).scatter(0, flat_idx, projected).view(B, L, D)
+
+            # inputs_embeds has zeros at audio positions, so addition = replacement
+            inputs_embeds = inputs_embeds.to(projected_dense.dtype) + projected_dense
+
         return self.language_model(
             input_ids=input_ids,
             attention_mask=attention_mask,

@@ -60,10 +60,10 @@ srun singularity exec --nv \
     --master_port=${MASTER_PORT} \
     cli/train_speech2speech.py \
       training_args.output_dir=\"${OUTPUT_DIR}\" \
-      training_args.num_train_epochs=1 \
-      training_args.learning_rate=2e-5 \
-      training_args.per_device_train_batch_size=2 \
-      training_args.gradient_accumulation_steps=8 \
+      training_args.num_train_epochs=10 \
+      training_args.learning_rate=1.6e-4 \
+      training_args.per_device_train_batch_size=4 \
+      training_args.gradient_accumulation_steps=2 \
       training_args.eval_steps=500 \
       training_args.save_steps=100 \
       training_args.logging_steps=10"

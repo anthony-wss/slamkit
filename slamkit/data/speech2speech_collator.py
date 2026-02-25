@@ -209,22 +209,27 @@ class Speech2SpeechDataCollator:
             - user_input: {start, end, text}
             - model_response: {start, end, text}
             - metadata: {podcast_id, ...}
+
+        Returns dict with inputs_embeds, attention_mask, labels, and audio
+        feature tensors for the model's forward() to project via audio_projector.
         """
         batch_size = len(features)
 
         all_inputs_embeds = []
         all_attention_masks = []
         all_labels = []
+        all_audio_infos = []
 
         for i, feature in enumerate(features):
             try:
                 podcast_id = feature.get('metadata', {}).get('podcast_id', 'unknown')
-                inputs_embeds, labels = self._process_single_sample(feature)
+                inputs_embeds, labels, audio_infos = self._process_single_sample(feature)
                 attention_mask = torch.ones(inputs_embeds.shape[0], dtype=torch.long)
 
                 all_inputs_embeds.append(inputs_embeds)
                 all_attention_masks.append(attention_mask)
                 all_labels.append(labels)
+                all_audio_infos.append(audio_infos)
             except Exception as e:
                 # Skip samples that fail (e.g., missing files)
                 podcast_id = feature.get('metadata', {}).get('podcast_id', 'unknown')
@@ -278,10 +283,41 @@ class Speech2SpeechDataCollator:
             padded_attention_masks.append(attention_mask)
             padded_labels.append(labels)
 
+        # Build flattened audio feature tensors for model.forward()
+        audio_features_list = []
+        batch_indices_list = []
+        seq_positions_list = []
+
+        for batch_idx, audio_infos in enumerate(all_audio_infos):
+            for start_pos, feat in audio_infos:
+                num_frames = feat.shape[0]
+                # Only include frames that fit within max_len
+                effective_frames = min(num_frames, max_len - start_pos)
+                if effective_frames <= 0:
+                    continue
+                audio_features_list.append(feat[:effective_frames])
+                batch_indices_list.extend([batch_idx] * effective_frames)
+                seq_positions_list.extend(range(start_pos, start_pos + effective_frames))
+
+        device = padded_inputs_embeds[0].device
+
+        if audio_features_list:
+            audio_features = torch.cat(audio_features_list, dim=0)
+            audio_batch_indices = torch.tensor(batch_indices_list, dtype=torch.long, device=device)
+            audio_seq_positions = torch.tensor(seq_positions_list, dtype=torch.long, device=device)
+        else:
+            feat_dim = self.model.whisper_hidden_size * self.model.downsample_k
+            audio_features = torch.empty(0, feat_dim, device=device)
+            audio_batch_indices = torch.empty(0, dtype=torch.long, device=device)
+            audio_seq_positions = torch.empty(0, dtype=torch.long, device=device)
+
         return {
             "inputs_embeds": torch.stack(padded_inputs_embeds, dim=0),
             "attention_mask": torch.stack(padded_attention_masks, dim=0),
             "labels": torch.stack(padded_labels, dim=0),
+            "audio_features": audio_features,
+            "audio_batch_indices": audio_batch_indices,
+            "audio_seq_positions": audio_seq_positions,
         }
 
     def _process_single_sample(self, feature: Dict) -> tuple:
@@ -289,7 +325,10 @@ class Speech2SpeechDataCollator:
         Process a single sample.
 
         Returns:
-            (inputs_embeds, labels) tensors
+            (inputs_embeds, labels, audio_infos) where audio_infos is a list of
+            (seq_position, raw_whisper_features) tuples for audio segments.
+            The raw features will be projected by the model's audio_projector
+            inside forward() so that gradients flow correctly.
         """
         context = feature.get('context', [])
         user_input = feature['user_input']
@@ -321,16 +360,19 @@ class Speech2SpeechDataCollator:
         audio_segments.append(user_audio)
         audio_srs.append(user_sr)
 
-        # Extract Whisper embeddings for all audio
+        # Extract raw Whisper features (no projection - projection happens in forward())
         if audio_segments:
-            all_audio_embeds = self.model.extract_whisper_embeddings(audio_segments, audio_srs)
+            all_audio_features = self.model.extract_whisper_features(audio_segments, audio_srs)
         else:
-            all_audio_embeds = None
+            all_audio_features = None
 
-        # Build the sequence
+        device = self.model.language_model.device
+
+        # Build the sequence with zero placeholders for audio positions
         all_embeds = []
         all_token_ids = []  # For label creation
-        current_embed_idx = 0
+        audio_infos = []  # (seq_position, raw_features) tuples
+        current_pos = 0
 
         # Process context turns
         for i, turn in enumerate(context):
@@ -345,28 +387,36 @@ class Speech2SpeechDataCollator:
             suffix = f"\n{text}<|im_end|>\n"
             suffix_ids = self.tokenizer.encode(suffix, add_special_tokens=False)
 
-            # Get embeddings
+            # Get text embeddings
             with torch.no_grad():
                 prefix_emb = self.model.get_input_embeddings()(
-                    torch.tensor(prefix_ids, device=self.model.language_model.device)
+                    torch.tensor(prefix_ids, device=device)
                 )
                 suffix_emb = self.model.get_input_embeddings()(
-                    torch.tensor(suffix_ids, device=self.model.language_model.device)
+                    torch.tensor(suffix_ids, device=device)
                 )
 
-            # Audio embeddings
-            audio_emb = all_audio_embeds[i] if all_audio_embeds is not None else None
+            all_embeds.append(prefix_emb)
+            current_pos += len(prefix_ids)
 
-            # Concatenate
-            if audio_emb is not None:
-                turn_emb = torch.cat([prefix_emb, audio_emb, suffix_emb], dim=0)
-                # Labels for context (all masked)
-                turn_labels = [-100] * (len(prefix_ids) + audio_emb.shape[0] + len(suffix_ids))
-            else:
-                turn_emb = torch.cat([prefix_emb, suffix_emb], dim=0)
-                turn_labels = [-100] * (len(prefix_ids) + len(suffix_ids))
+            # Audio: zero placeholder + record raw features for forward()
+            if all_audio_features is not None:
+                audio_feat = all_audio_features[i]  # [num_frames, feat_dim]
+                num_frames = audio_feat.shape[0]
+                placeholder = torch.zeros(
+                    num_frames, self.model.lm_hidden_size,
+                    device=device, dtype=prefix_emb.dtype
+                )
+                all_embeds.append(placeholder)
+                audio_infos.append((current_pos, audio_feat))
+                current_pos += num_frames
 
-            all_embeds.append(turn_emb)
+            all_embeds.append(suffix_emb)
+            current_pos += len(suffix_ids)
+
+            # Labels for context (all masked)
+            num_audio = all_audio_features[i].shape[0] if all_audio_features is not None else 0
+            turn_labels = [-100] * (len(prefix_ids) + num_audio + len(suffix_ids))
             all_token_ids.extend(turn_labels)
 
         # Process user input
@@ -378,23 +428,32 @@ class Speech2SpeechDataCollator:
 
         with torch.no_grad():
             user_prefix_emb = self.model.get_input_embeddings()(
-                torch.tensor(user_prefix_ids, device=self.model.language_model.device)
+                torch.tensor(user_prefix_ids, device=device)
             )
             user_suffix_emb = self.model.get_input_embeddings()(
-                torch.tensor(user_suffix_ids, device=self.model.language_model.device)
+                torch.tensor(user_suffix_ids, device=device)
             )
 
-        # User audio embeddings (last one)
-        user_audio_emb = all_audio_embeds[-1] if all_audio_embeds is not None else None
+        all_embeds.append(user_prefix_emb)
+        current_pos += len(user_prefix_ids)
 
-        if user_audio_emb is not None:
-            user_emb = torch.cat([user_prefix_emb, user_audio_emb, user_suffix_emb], dim=0)
-            user_labels = [-100] * (len(user_prefix_ids) + user_audio_emb.shape[0] + len(user_suffix_ids))
-        else:
-            user_emb = torch.cat([user_prefix_emb, user_suffix_emb], dim=0)
-            user_labels = [-100] * (len(user_prefix_ids) + len(user_suffix_ids))
+        # User audio: zero placeholder + record raw features
+        if all_audio_features is not None:
+            user_audio_feat = all_audio_features[-1]
+            user_num_frames = user_audio_feat.shape[0]
+            user_placeholder = torch.zeros(
+                user_num_frames, self.model.lm_hidden_size,
+                device=device, dtype=user_prefix_emb.dtype
+            )
+            all_embeds.append(user_placeholder)
+            audio_infos.append((current_pos, user_audio_feat))
+            current_pos += user_num_frames
 
-        all_embeds.append(user_emb)
+        all_embeds.append(user_suffix_emb)
+        current_pos += len(user_suffix_ids)
+
+        user_num_audio = all_audio_features[-1].shape[0] if all_audio_features is not None else 0
+        user_labels = [-100] * (len(user_prefix_ids) + user_num_audio + len(user_suffix_ids))
         all_token_ids.extend(user_labels)
 
         # Process assistant response (this is where we compute loss)
@@ -433,7 +492,7 @@ class Speech2SpeechDataCollator:
         # Get embeddings for assistant response
         with torch.no_grad():
             assistant_emb = self.model.get_input_embeddings()(
-                torch.tensor(assistant_token_ids, device=self.model.language_model.device)
+                torch.tensor(assistant_token_ids, device=device)
             )
 
         all_embeds.append(assistant_emb)
@@ -453,7 +512,7 @@ class Speech2SpeechDataCollator:
         inputs_embeds = torch.cat(all_embeds, dim=0)
         labels = torch.tensor(all_token_ids, dtype=torch.long)
 
-        return inputs_embeds, labels
+        return inputs_embeds, labels, audio_infos
 
     def clear_cache(self, include_failed: bool = False):
         """Clear audio and token caches.
