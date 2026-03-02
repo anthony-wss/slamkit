@@ -102,6 +102,13 @@ def main(cfg: DictConfig):
             streaming=cfg.data.get("streaming", False)
         )
 
+    # Optionally subsample the eval dataset
+    eval_subset_size = cfg.data.get("eval_subset_size", None)
+    if eval_subset_size and val_dataset and not cfg.data.get("streaming", False):
+        if eval_subset_size < len(val_dataset):
+            logger.info(f"Subsampling eval dataset: {len(val_dataset)} -> {eval_subset_size}")
+            val_dataset = val_dataset.select(range(eval_subset_size))
+
     if cfg.data.get("streaming", False):
         logger.info("Using streaming dataset")
     else:

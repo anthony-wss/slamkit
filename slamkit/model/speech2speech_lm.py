@@ -332,30 +332,41 @@ class Speech2SpeechLM(PreTrainedModel):
         Forward pass. Can accept either input_ids or inputs_embeds.
 
         For training, the data collator provides:
-          - inputs_embeds: text embeddings with zeros at audio positions
+          - input_ids: token IDs with placeholders at audio positions
           - audio_features: raw Whisper features [N, feat_dim]
           - audio_batch_indices: batch index for each audio frame [N]
           - audio_seq_positions: sequence position for each audio frame [N]
 
-        The audio_projector is applied here (inside forward) so that DDP
-        can track its gradients for proper synchronization.
+        The embedding lookup and audio_projector are applied here (inside
+        forward) so that gradients flow through token embeddings and DDP
+        can track the audio_projector gradients.
         """
-        # Apply trainable audio projector and splice into inputs_embeds
+        # Step 1: Convert input_ids to inputs_embeds (inside autograd graph)
+        if inputs_embeds is None and input_ids is not None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+            input_ids = None  # Use inputs_embeds from here on
+
+        # Step 2: Splice projected audio features into embedding positions
         if audio_features is not None and audio_features.numel() > 0:
             projected = self.audio_projector(audio_features)  # [N, lm_hidden_size]
+            projected = projected.to(inputs_embeds.dtype)
 
             B, L, D = inputs_embeds.shape
-            # Build dense tensor with projected audio at the right positions
-            flat_idx = (audio_batch_indices * L + audio_seq_positions).unsqueeze(1).expand(-1, D)
+            flat_idx = audio_batch_indices * L + audio_seq_positions
+            flat_idx_exp = flat_idx.unsqueeze(1).expand(-1, D)
+
+            # Zero out placeholder embeddings at audio positions, then add projected
+            audio_mask = torch.zeros(B * L, 1, device=inputs_embeds.device, dtype=inputs_embeds.dtype)
+            audio_mask.scatter_(0, flat_idx.unsqueeze(1), 1.0)
+            inputs_embeds = inputs_embeds * (1 - audio_mask.view(B, L, 1))
+
             projected_dense = torch.zeros(
                 B * L, D, device=projected.device, dtype=projected.dtype
-            ).scatter(0, flat_idx, projected).view(B, L, D)
-
-            # inputs_embeds has zeros at audio positions, so addition = replacement
-            inputs_embeds = inputs_embeds.to(projected_dense.dtype) + projected_dense
+            ).scatter(0, flat_idx_exp, projected).view(B, L, D)
+            inputs_embeds = inputs_embeds + projected_dense
 
         return self.language_model(
-            input_ids=input_ids,
+            input_ids=None,
             attention_mask=attention_mask,
             labels=labels,
             inputs_embeds=inputs_embeds,

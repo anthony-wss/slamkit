@@ -3,7 +3,7 @@
 #SBATCH --output=/work/u3937558/slamkit/example_natvoices2s_word/logs/train_%j.out
 #SBATCH --error=/work/u3937558/slamkit/example_natvoices2s_word/logs/train_%j.err
 #SBATCH --partition=normal
-#SBATCH --account=MST114563
+#SBATCH --account=MST115022
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
@@ -43,7 +43,6 @@ singularity exec --nv \
     export HF_HUB_OFFLINE=1 && \
     export TRANSFORMERS_OFFLINE=1 && \
     export WANDB_API_KEY=${WANDB_API_KEY:-} && \
-    source /work/u3937558/auv-codec/venv/bin/activate && \
     cd /workspace && \
     torchrun --nproc_per_node=2 --master_port=29500 \
     cli/train_word_interleaved.py \
@@ -52,8 +51,8 @@ singularity exec --nv \
       training_args.learning_rate=2e-5 \
       training_args.per_device_train_batch_size=2 \
       training_args.gradient_accumulation_steps=8 \
-      training_args.eval_steps=500 \
-      training_args.save_steps=100 \
-      training_args.logging_steps=10"
+      training_args.eval_steps=50 \
+      training_args.save_steps=50 \
+      training_args.logging_steps=5"
 
 echo "Training completed at $(date)"

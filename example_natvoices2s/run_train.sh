@@ -8,7 +8,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=64
 #SBATCH --gpus-per-node=8
-#SBATCH --time=48:00:00
+#SBATCH --time=24:00:00
 
 # NatVoiceS2S Speech-to-Speech Training Script
 # Uses 16 GPUs (2 nodes x 8 GPUs) with torchrun for distributed training
@@ -24,7 +24,7 @@ mkdir -p /work/u3937558/.cache
 
 # Generate timestamp for unique output directory
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-OUTPUT_DIR="example_natvoices2s/checkpoints/v0.1_${TIMESTAMP}"
+OUTPUT_DIR="example_natvoices2s/checkpoints/v0.4a_${TIMESTAMP}"
 
 echo "Output directory: ${OUTPUT_DIR}"
 
@@ -59,12 +59,15 @@ srun singularity exec --nv \
     --master_addr=${MASTER_ADDR} \
     --master_port=${MASTER_PORT} \
     cli/train_speech2speech.py \
+      data.train_path=/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.4a-train.jsonl \
+      data.bench_path=/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.4a-bench.jsonl \
+      +data.eval_subset_size=6000 \
       training_args.output_dir=\"${OUTPUT_DIR}\" \
-      training_args.num_train_epochs=10 \
+      training_args.num_train_epochs=1 \
       training_args.learning_rate=1.6e-4 \
       training_args.per_device_train_batch_size=4 \
       training_args.gradient_accumulation_steps=2 \
-      training_args.eval_steps=500 \
+      training_args.eval_steps=100 \
       training_args.save_steps=100 \
       training_args.logging_steps=10"
 

@@ -304,55 +304,64 @@ class WordInterleavedDataCollator:
             - user_input: {start, end, text}
             - model_response: {start, end, text}
             - metadata: {podcast_id, ...}
+
+        Returns dict with input_ids, attention_mask, labels, and audio feature
+        tensors. Embedding lookup and audio projection happen inside model.forward()
+        so that gradients flow correctly through DDP.
         """
         batch_size = len(features)
 
-        all_inputs_embeds = []
-        all_attention_masks = []
+        all_input_ids = []
         all_labels = []
+        all_audio_infos = []
+
+        pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
 
         for i, feature in enumerate(features):
             try:
                 podcast_id = feature.get('metadata', {}).get('podcast_id', 'unknown')
-                inputs_embeds, labels = self._process_single_sample(feature)
-                attention_mask = torch.ones(inputs_embeds.shape[0], dtype=torch.long)
+                input_ids, labels, audio_infos = self._process_single_sample(feature)
 
-                all_inputs_embeds.append(inputs_embeds)
-                all_attention_masks.append(attention_mask)
+                all_input_ids.append(input_ids)
                 all_labels.append(labels)
+                all_audio_infos.append(audio_infos)
             except Exception as e:
                 podcast_id = feature.get('metadata', {}).get('podcast_id', 'unknown')
                 print(f"Warning: Skipping sample {i} (podcast_id={podcast_id}) due to error: {e}")
                 continue
 
-        if len(all_inputs_embeds) == 0:
+        if len(all_input_ids) == 0:
             failed_ids = [f.get('metadata', {}).get('podcast_id', 'unknown') for f in features]
             raise RuntimeError(f"All {batch_size} samples in batch failed to process. Podcast IDs: {failed_ids}")
 
         # Pad sequences
-        max_len = min(max(emb.shape[0] for emb in all_inputs_embeds), self.max_length)
+        max_len = min(max(len(ids) for ids in all_input_ids), self.max_length)
 
-        padded_inputs_embeds = []
+        padded_input_ids = []
         padded_attention_masks = []
         padded_labels = []
 
-        for inputs_embeds, attention_mask, labels in zip(
-            all_inputs_embeds, all_attention_masks, all_labels
-        ):
-            seq_len = inputs_embeds.shape[0]
+        for input_ids, labels in zip(all_input_ids, all_labels):
+            # Convert to tensors
+            input_ids_t = torch.tensor(input_ids, dtype=torch.long)
+            labels_t = torch.tensor(labels, dtype=torch.long)
+            seq_len = len(input_ids)
+            attention_mask = torch.ones(seq_len, dtype=torch.long)
 
+            # Truncate if needed
             if seq_len > max_len:
-                inputs_embeds = inputs_embeds[:max_len]
+                input_ids_t = input_ids_t[:max_len]
                 attention_mask = attention_mask[:max_len]
-                labels = labels[:max_len]
+                labels_t = labels_t[:max_len]
                 seq_len = max_len
 
+            # Pad if needed
             if seq_len < max_len:
                 pad_len = max_len - seq_len
 
-                inputs_embeds = torch.cat([
-                    inputs_embeds,
-                    torch.zeros(pad_len, inputs_embeds.shape[1], device=inputs_embeds.device)
+                input_ids_t = torch.cat([
+                    input_ids_t,
+                    torch.full((pad_len,), pad_token_id, dtype=torch.long)
                 ], dim=0)
 
                 attention_mask = torch.cat([
@@ -360,19 +369,48 @@ class WordInterleavedDataCollator:
                     torch.zeros(pad_len, dtype=torch.long)
                 ], dim=0)
 
-                labels = torch.cat([
-                    labels,
+                labels_t = torch.cat([
+                    labels_t,
                     torch.full((pad_len,), -100, dtype=torch.long)
                 ], dim=0)
 
-            padded_inputs_embeds.append(inputs_embeds)
+            padded_input_ids.append(input_ids_t)
             padded_attention_masks.append(attention_mask)
-            padded_labels.append(labels)
+            padded_labels.append(labels_t)
+
+        # Build flattened audio feature tensors for model.forward()
+        audio_features_list = []
+        batch_indices_list = []
+        seq_positions_list = []
+
+        for batch_idx, audio_infos in enumerate(all_audio_infos):
+            for start_pos, feat in audio_infos:
+                num_frames = feat.shape[0]
+                # Only include frames that fit within max_len
+                effective_frames = min(num_frames, max_len - start_pos)
+                if effective_frames <= 0:
+                    continue
+                audio_features_list.append(feat[:effective_frames])
+                batch_indices_list.extend([batch_idx] * effective_frames)
+                seq_positions_list.extend(range(start_pos, start_pos + effective_frames))
+
+        if audio_features_list:
+            audio_features = torch.cat(audio_features_list, dim=0)
+            audio_batch_indices = torch.tensor(batch_indices_list, dtype=torch.long)
+            audio_seq_positions = torch.tensor(seq_positions_list, dtype=torch.long)
+        else:
+            feat_dim = self.model.whisper_hidden_size * self.model.downsample_k
+            audio_features = torch.empty(0, feat_dim)
+            audio_batch_indices = torch.empty(0, dtype=torch.long)
+            audio_seq_positions = torch.empty(0, dtype=torch.long)
 
         return {
-            "inputs_embeds": torch.stack(padded_inputs_embeds, dim=0),
+            "input_ids": torch.stack(padded_input_ids, dim=0),
             "attention_mask": torch.stack(padded_attention_masks, dim=0),
             "labels": torch.stack(padded_labels, dim=0),
+            "audio_features": audio_features,
+            "audio_batch_indices": audio_batch_indices,
+            "audio_seq_positions": audio_seq_positions,
         }
 
     def _process_single_sample(self, feature: Dict) -> tuple:
@@ -380,7 +418,13 @@ class WordInterleavedDataCollator:
         Process a single sample.
 
         Returns:
-            (inputs_embeds, labels) tensors
+            (input_ids, labels, audio_infos) where:
+            - input_ids: List[int] with token IDs for text/speech positions
+              and placeholder IDs at audio (Whisper) positions
+            - labels: List[int] with -100 for masked positions
+            - audio_infos: List[(seq_position, raw_whisper_features)] tuples.
+              The raw features will be projected by the model's audio_projector
+              inside forward().
         """
         context = feature.get('context', [])
         user_input = feature['user_input']
@@ -412,15 +456,20 @@ class WordInterleavedDataCollator:
         audio_segments.append(user_audio)
         audio_srs.append(user_sr)
 
-        # Extract Whisper embeddings for all audio
+        # Extract raw Whisper features (no projection - projection happens in forward())
         if audio_segments:
-            all_audio_embeds = self.model.extract_whisper_embeddings(audio_segments, audio_srs)
+            all_audio_features = self.model.extract_whisper_features(audio_segments, audio_srs)
         else:
-            all_audio_embeds = None
+            all_audio_features = None
 
-        # Build the sequence
-        all_embeds = []
-        all_token_ids = []  # For label creation
+        # Placeholder token ID for audio positions (replaced by projected audio in forward())
+        audio_placeholder_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+
+        # Build input_ids and labels as plain lists
+        all_ids = []
+        all_labels = []
+        audio_infos = []  # (seq_position, raw_features) tuples
+        current_pos = 0
 
         # Process context turns
         for i, turn in enumerate(context):
@@ -433,25 +482,24 @@ class WordInterleavedDataCollator:
             suffix = f"\n{text}<|im_end|>\n"
             suffix_ids = self.tokenizer.encode(suffix, add_special_tokens=False)
 
-            with torch.no_grad():
-                prefix_emb = self.model.get_input_embeddings()(
-                    torch.tensor(prefix_ids, device=self.model.language_model.device)
-                )
-                suffix_emb = self.model.get_input_embeddings()(
-                    torch.tensor(suffix_ids, device=self.model.language_model.device)
-                )
+            all_ids.extend(prefix_ids)
+            current_pos += len(prefix_ids)
 
-            audio_emb = all_audio_embeds[i] if all_audio_embeds is not None else None
+            # Audio: placeholder IDs + record raw features for forward()
+            num_audio = 0
+            if all_audio_features is not None:
+                audio_feat = all_audio_features[i]  # [num_frames, feat_dim]
+                num_audio = audio_feat.shape[0]
+                all_ids.extend([audio_placeholder_id] * num_audio)
+                audio_infos.append((current_pos, audio_feat))
+                current_pos += num_audio
 
-            if audio_emb is not None:
-                turn_emb = torch.cat([prefix_emb, audio_emb, suffix_emb], dim=0)
-                turn_labels = [-100] * (len(prefix_ids) + audio_emb.shape[0] + len(suffix_ids))
-            else:
-                turn_emb = torch.cat([prefix_emb, suffix_emb], dim=0)
-                turn_labels = [-100] * (len(prefix_ids) + len(suffix_ids))
+            all_ids.extend(suffix_ids)
+            current_pos += len(suffix_ids)
 
-            all_embeds.append(turn_emb)
-            all_token_ids.extend(turn_labels)
+            # Labels for context (all masked)
+            turn_labels = [-100] * (len(prefix_ids) + num_audio + len(suffix_ids))
+            all_labels.extend(turn_labels)
 
         # Process user input
         user_prefix = "<|im_start|>user\nAudio: "
@@ -460,31 +508,29 @@ class WordInterleavedDataCollator:
         user_suffix = f"\n{user_input['text']}<|im_end|>\n"
         user_suffix_ids = self.tokenizer.encode(user_suffix, add_special_tokens=False)
 
-        with torch.no_grad():
-            user_prefix_emb = self.model.get_input_embeddings()(
-                torch.tensor(user_prefix_ids, device=self.model.language_model.device)
-            )
-            user_suffix_emb = self.model.get_input_embeddings()(
-                torch.tensor(user_suffix_ids, device=self.model.language_model.device)
-            )
+        all_ids.extend(user_prefix_ids)
+        current_pos += len(user_prefix_ids)
 
-        user_audio_emb = all_audio_embeds[-1] if all_audio_embeds is not None else None
+        # User audio: placeholder IDs + record raw features
+        user_num_audio = 0
+        if all_audio_features is not None:
+            user_audio_feat = all_audio_features[-1]
+            user_num_audio = user_audio_feat.shape[0]
+            all_ids.extend([audio_placeholder_id] * user_num_audio)
+            audio_infos.append((current_pos, user_audio_feat))
+            current_pos += user_num_audio
 
-        if user_audio_emb is not None:
-            user_emb = torch.cat([user_prefix_emb, user_audio_emb, user_suffix_emb], dim=0)
-            user_labels = [-100] * (len(user_prefix_ids) + user_audio_emb.shape[0] + len(user_suffix_ids))
-        else:
-            user_emb = torch.cat([user_prefix_emb, user_suffix_emb], dim=0)
-            user_labels = [-100] * (len(user_prefix_ids) + len(user_suffix_ids))
+        all_ids.extend(user_suffix_ids)
+        current_pos += len(user_suffix_ids)
 
-        all_embeds.append(user_emb)
-        all_token_ids.extend(user_labels)
+        user_labels = [-100] * (len(user_prefix_ids) + user_num_audio + len(user_suffix_ids))
+        all_labels.extend(user_labels)
 
         # Process assistant response (word-interleaved)
         assistant_prefix = "<|im_start|>assistant\n"
         assistant_prefix_ids = self.tokenizer.encode(assistant_prefix, add_special_tokens=False)
 
-        # Build word-interleaved content
+        # Build word-interleaved content (already token IDs)
         interleaved_ids = self._build_word_interleaved_response(podcast_id, model_response)
 
         # End token
@@ -493,13 +539,7 @@ class WordInterleavedDataCollator:
         # Full assistant sequence
         assistant_token_ids = assistant_prefix_ids + interleaved_ids + end_ids
 
-        # Get embeddings for assistant response
-        with torch.no_grad():
-            assistant_emb = self.model.get_input_embeddings()(
-                torch.tensor(assistant_token_ids, device=self.model.language_model.device)
-            )
-
-        all_embeds.append(assistant_emb)
+        all_ids.extend(assistant_token_ids)
 
         # Labels: mask prefix, compute loss on interleaved content + end token
         assistant_labels = (
@@ -507,13 +547,9 @@ class WordInterleavedDataCollator:
             interleaved_ids +
             end_ids
         )
-        all_token_ids.extend(assistant_labels)
+        all_labels.extend(assistant_labels)
 
-        # Concatenate all embeddings
-        inputs_embeds = torch.cat(all_embeds, dim=0)
-        labels = torch.tensor(all_token_ids, dtype=torch.long)
-
-        return inputs_embeds, labels
+        return all_ids, all_labels, audio_infos
 
     def clear_cache(self, include_failed: bool = False):
         """Clear all caches.

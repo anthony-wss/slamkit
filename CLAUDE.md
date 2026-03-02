@@ -66,32 +66,33 @@ When running GPU workloads, follow these guidelines:
 
 **Running a GPU command with singularity:**
 ```bash
-srun --partition dev --gpus-per-node 1 --account MST114563 -N 1 -n 1 \
+srun --partition dev --gpus-per-node 1 --account MST115022 -N 1 -n 1 \
   singularity exec --nv -B /work/u3937558:/work/u3937558 \
   /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
-  bash -c "source /work/u3937558/auv-codec/venv/bin/activate && python your_script.py"
+  bash -c "export HF_HOME=/work/u3937558/.cache/huggingface && export HF_HUB_OFFLINE=1 && export TRANSFORMERS_OFFLINE=1 && unset SSL_CERT_FILE && cd /work/u3937558/slamkit && python your_script.py"
 ```
 
 **Running a CPU-only command in singularity (no GPU allocation):**
 ```bash
 singularity exec -B /work/u3937558:/work/u3937558 \
   /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
-  bash -c "source /work/u3937558/auv-codec/venv/bin/activate && pip list"
+  bash -c "cd /work/u3937558/slamkit && pip list"
 ```
 
 **Testing GPU availability:**
 ```bash
-srun --partition dev --gpus-per-node 1 --account MST114563 -N 1 -n 1 \
+srun --partition dev --gpus-per-node 1 --account MST115022 -N 1 -n 1 \
   singularity exec --nv -B /work/u3937558:/work/u3937558 \
   /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
   bash -c "PYTHONNOUSERSITE=1 python3 -c \"import torch; print('CUDA:', torch.cuda.is_available())\""
 ```
 
 **Important notes:**
-- The venv at `/work/u3937558/auv-codec/venv` was created inside the singularity container, so it must be used from within singularity (it links to `/opt/conda/bin/python3` which only exists inside the container).
+- **The venv at `/work/u3937558/auv-codec/venv` no longer exists.** Packages are installed to `~/.local/` via `pip install --user` inside the container, so no venv activation is needed. Just run python directly inside singularity.
 - Use `--nv` flag with singularity to enable GPU access.
 - The singularity image is: `/work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif`
-- Account for job submission: `MST114563`
+- Account for job submission: `MST115022`
+- Compute nodes cannot access the internet. Set `HF_HOME=/work/u3937558/.cache/huggingface`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and `unset SSL_CERT_FILE` when running inside singularity on compute nodes.
 - To check running jobs: `squeue -u u3937558`
 
 ### Running Commands
