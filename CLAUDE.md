@@ -291,7 +291,7 @@ All scripts use Hydra configurations located in `config/`. Key config groups:
 ### Key Design Patterns
 
 1. **Feature Sharing**: Extract features once, reuse across different tokenizers with same feature extractor
-2. **Hydra Overrides**: Use `+training_args.param=value` for HuggingFace TrainingArguments
+2. **Hydra Overrides**: Use `+training_args.param=value` for HuggingFace TrainingArguments not already defined in the training args YAML (e.g., `+training_args.max_steps=N`, `+training_args.report_to=none`). Keys already in the YAML (like `output_dir`, `learning_rate`, `save_steps`) can be overridden without `+`.
 3. **Multi-file datasets**: Use glob patterns for train/val paths to merge shards
 4. **Tokenizer-Model Matching**: For interleaved models, text_tokeniser_path must match model base_model_name
 5. **Packing**: Only supported with flash_attention_2 (`model.config_args.attn_implementation=flash_attention_2`)
