@@ -265,6 +265,32 @@ def main(cfg: DictConfig):
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"sample_{cfg.data.sample_index}"
 
+    # Save context and user input audio for debugging
+    sample_data = sample
+    metadata = sample_data.get('metadata', {})
+    podcast_id = metadata.get('podcast_id', '0001').zfill(4)
+    audio_file = os.path.join(cfg.data.audio_base_path, f"MSP-PODCAST_{podcast_id}.flac")
+
+    context = sample_data.get('context', [])
+    for i, turn in enumerate(context):
+        seg_audio, seg_sr = extract_audio_segment(audio_file, turn['start'], turn['end'])
+        seg_path = output_dir / f"{prefix}_context_{i}_{turn['role']}.wav"
+        torchaudio.save(str(seg_path), torch.tensor(seg_audio).unsqueeze(0), seg_sr)
+        print(f"Context {i} ({turn['role']}) saved to: {seg_path}")
+
+    user_input = sample_data['user_input']
+    user_seg, user_seg_sr = extract_audio_segment(audio_file, user_input['start'], user_input['end'])
+    user_seg_path = output_dir / f"{prefix}_user_input.wav"
+    torchaudio.save(str(user_seg_path), torch.tensor(user_seg).unsqueeze(0), user_seg_sr)
+    print(f"User input saved to: {user_seg_path}")
+
+    # Save ground truth response audio
+    model_resp = sample_data['model_response']
+    gt_audio, gt_sr = extract_audio_segment(audio_file, model_resp['start'], model_resp['end'])
+    gt_path = output_dir / f"{prefix}_ground_truth.wav"
+    torchaudio.save(str(gt_path), torch.tensor(gt_audio).unsqueeze(0), gt_sr)
+    print(f"Ground truth audio saved to: {gt_path}")
+
     # Save generated text
     text_path = output_dir / f"{prefix}.txt"
     with open(text_path, 'w') as f:

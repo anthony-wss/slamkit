@@ -134,6 +134,67 @@ singularity exec --nv \
       training_args.logging_steps=5"
 ```
 
+## Inference
+
+Run inference on a single sample from the dataset using `cli/infer_speech2speech.py`. This loads a trained checkpoint, generates a text + speech response, and decodes WavTokenizer codes to audio.
+
+### Quick Start
+
+```bash
+srun --partition dev --gpus-per-node 1 --account MST115022 -N 1 -n 1 \
+  singularity exec --nv -B /work/u3937558:/work/u3937558 \
+  /work/u3937558/slamkit/pytorch_2.6.0-cuda12.4-cudnn9-devel.sif \
+  bash -c "export HF_HOME=/work/u3937558/.cache/huggingface && \
+    export HF_HUB_OFFLINE=1 && export TRANSFORMERS_OFFLINE=1 && \
+    unset SSL_CERT_FILE && \
+    cd /work/u3937558/slamkit && \
+    python cli/infer_speech2speech.py --config-name=infer_speech2speech_v04a"
+```
+
+### Configuration
+
+The inference config is at `config/infer_speech2speech_v04a.yaml`:
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `model.checkpoint_path` | `example_natvoices2s/checkpoints/v0.4a_.../checkpoint-3800` | Trained model checkpoint |
+| `data.bench_path` | v0.4a bench JSONL | Dataset to sample from |
+| `data.sample_index` | 0 | Which sample to run inference on |
+| `data.max_context_turns` | 3 | Max dialogue context turns |
+| `inference.max_new_tokens` | 500 | Max generated tokens |
+| `inference.do_sample` | true | Use sampling (false = greedy) |
+| `inference.temperature` | 0.8 | Sampling temperature |
+| `inference.top_p` | 0.9 | Nucleus sampling threshold |
+| `output_dir` | `./generated_s2s_v04a/` | Output directory |
+
+### Running on Different Samples
+
+```bash
+# Run on a specific sample from the bench set
+python cli/infer_speech2speech.py --config-name=infer_speech2speech_v04a data.sample_index=42
+
+# Run on a sample from the training set
+python cli/infer_speech2speech.py --config-name=infer_speech2speech_v04a \
+  data.bench_path=/work/u3937558/NatVoiceS2S-Bench/natvoices2s_dataset_v0.4a-train.jsonl \
+  data.sample_index=290846
+
+# Greedy decoding
+python cli/infer_speech2speech.py --config-name=infer_speech2speech_v04a inference.do_sample=false
+```
+
+### Output Files
+
+For each sample, the script saves the following to `output_dir`:
+
+| File | Description |
+|------|-------------|
+| `sample_N.txt` | Ground truth vs generated text |
+| `sample_N.wav` | Generated speech audio (24kHz, decoded from WavTokenizer) |
+| `sample_N_codes.pt` | Raw WavTokenizer discrete codes |
+| `sample_N_context_K_ROLE.wav` | Context turn K audio (for debugging) |
+| `sample_N_user_input.wav` | User input audio |
+| `sample_N_ground_truth.wav` | Ground truth response audio |
+
 ## Model Architecture
 
 ```
