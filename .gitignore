@@ -23,7 +23,10 @@ example_natvoices2s/logs
 scripts/check_audios/logs
 example_natvoices2s_word/logs
 example_natvoices2s_word/checkpoints
+example_natvoices2s_token/logs
+example_natvoices2s_token/checkpoints
 generated_s2s/
+generated_s2s_v04a/
 .claude/
 
 # slurm
